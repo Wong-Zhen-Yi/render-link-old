@@ -1,0 +1,2974 @@
+#!/usr/bin/env python3
+"""Two-machine render & compute offload orchestrator over Computer Link.
+
+Pool (configured in ~/.config/render-offload/workers.json):
+  - ubuntu  (local Linux workstation)
+  - room-pc (remote Windows worker via Computer Link)
+
+Respects the `excluded` device list in workers.json.
+Supports Blender Cycles OptiX/Workbench/Eevee, Bob, FFmpeg NVENC, ImageMagick,
+Rubicon 3D renderer, gltfpack/gltf-transform, scientific Python sweeps
+(pre-warmed py-sci venv or uv --with), Cargo/Node/C++ builds, detached async
+jobs (submit/jobs/wait/logs/cancel), and telemetry history.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import re
+import signal
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+MIB = 1024 * 1024
+HOME = Path.home()
+CONFIG_PATH = HOME / ".config" / "render-offload" / "workers.json"
+CACHE_DIR = HOME / ".cache" / "render-offload"
+REMOTE_JOBS_CACHE = CACHE_DIR / "remote-jobs.json"
+REMOTE_JOBS_LOCK = CACHE_DIR / ".remote-jobs.lock"
+JOB_LOCKS_DIR = CACHE_DIR / "locks"
+HISTORY_LOG = HOME / ".local" / "share" / "render-offload" / "history.jsonl"
+ACTIVE_JOBS_DIR = HOME / ".local" / "share" / "Alterra" / "active-jobs"
+ROOM_PC_MOUNT_LOCAL = Path(os.environ.get("RENDER_OFFLOAD_MOUNT") or "/mnt/room-pc")
+WORKER_SCRIPT_LOCAL = HOME / ".local" / "share" / "render-offload" / "render-worker.py"
+RUBICON_SRC_LOCAL = Path(os.environ.get("RENDER_OFFLOAD_RUBICON_DIR") or (HOME / "Documents" / "GitHub" / "Rubicon"))
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+DEFAULT_SYNC_EXCLUDES = [
+    ".git",
+    "__pycache__",
+    "*.pyc",
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".DS_Store",
+]
+
+OPTIX_PRELUDE = r"""
+import os
+import bpy
+from bpy.app.handlers import persistent
+
+
+def _configure_cycles_prefs():
+    if os.environ.get("RENDER_OFFLOAD_CPU") == "1":
+        return None
+    prefs = bpy.context.preferences.addons.get("cycles")
+    if prefs is None:
+        return None
+    cprefs = prefs.preferences
+    for backend in ("OPTIX", "CUDA"):
+        try:
+            cprefs.compute_device_type = backend
+            cprefs.get_devices()
+            gpus = [d for d in cprefs.devices if d.type == backend]
+            if gpus:
+                for d in cprefs.devices:
+                    d.use = (d.type == backend)
+                return backend
+        except Exception:
+            continue
+    return None
+
+
+def _enable_cycles_gpu(scene=None):
+    backend = _configure_cycles_prefs()
+    if not backend:
+        return
+    scenes = [scene] if scene is not None else list(bpy.data.scenes)
+    for sc in scenes:
+        if sc is None:
+            continue
+        try:
+            sc.cycles.device = "GPU"
+        except Exception:
+            pass
+        if backend == "OPTIX" and hasattr(sc.cycles, "denoiser"):
+            try:
+                sc.cycles.denoiser = "OPTIX"
+            except Exception:
+                pass
+
+
+@persistent
+def _render_pre_gpu(scene, *_args):
+    _enable_cycles_gpu(scene)
+
+
+if _render_pre_gpu not in bpy.app.handlers.render_pre:
+    bpy.app.handlers.render_pre.append(_render_pre_gpu)
+_enable_cycles_gpu()
+""".strip()
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.is_file():
+        raise SystemExit(f"Missing config: {CONFIG_PATH}")
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def validate_job_name(job_name: str | None) -> str | None:
+    if job_name is None:
+        return None
+    if not JOB_NAME_RE.match(job_name) or ".." in job_name:
+        raise SystemExit(
+            f"Invalid --job name `{job_name}`: use 1-64 characters from [A-Za-z0-9._-] "
+            "(starting with a letter/digit, no `..`, spaces, or shell metacharacters)."
+        )
+    return job_name
+
+
+def check_target_allowed(cfg: dict, target: str) -> None:
+    if target == "auto":
+        return
+    excluded = {x.lower() for x in cfg.get("excluded", [])}
+    if target.lower() in excluded:
+        raise SystemExit(
+            f"Target `{target}` is explicitly excluded in {CONFIG_PATH} "
+            "(only ubuntu and room-pc are enabled)."
+        )
+    if target not in cfg["workers"]:
+        valid = ", ".join(["auto", *cfg["workers"].keys()])
+        raise SystemExit(f"Unknown target `{target}`. Choose one of: {valid}")
+
+
+def cl_bin() -> str:
+    found = shutil.which("cl") or str(HOME / ".local" / "bin" / "cl")
+    if not Path(found).exists():
+        raise SystemExit("Computer Link (`cl`) not found on PATH")
+    return found
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    capture: bool = False,
+    check: bool = True,
+    timeout: int | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv,
+        capture_output=capture,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=check,
+        timeout=timeout,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+    )
+
+
+def append_history(record: dict) -> None:
+    try:
+        HISTORY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        record.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        with HISTORY_LOG.open("a", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.write(json.dumps(record) + "\n")
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def load_cache_doc() -> dict:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with REMOTE_JOBS_LOCK.open("a+b") as lfh:
+        fcntl.flock(lfh, fcntl.LOCK_SH)
+        try:
+            if not REMOTE_JOBS_CACHE.is_file():
+                return {"jobs": [], "rubicon_hash": None}
+            raw = json.loads(REMOTE_JOBS_CACHE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {"jobs": raw, "rubicon_hash": None}
+            if isinstance(raw, dict):
+                raw.setdefault("jobs", [])
+                return raw
+            return {"jobs": [], "rubicon_hash": None}
+        except Exception:
+            return {"jobs": [], "rubicon_hash": None}
+        finally:
+            fcntl.flock(lfh, fcntl.LOCK_UN)
+
+
+def update_cache_doc(mutator) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with REMOTE_JOBS_LOCK.open("a+b") as lfh:
+        fcntl.flock(lfh, fcntl.LOCK_EX)
+        try:
+            doc = {"jobs": [], "rubicon_hash": None}
+            if REMOTE_JOBS_CACHE.is_file():
+                try:
+                    raw = json.loads(REMOTE_JOBS_CACHE.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        doc["jobs"] = raw
+                    elif isinstance(raw, dict):
+                        doc.update(raw)
+                except Exception:
+                    pass
+            mutator(doc)
+            tmp = REMOTE_JOBS_CACHE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            tmp.replace(REMOTE_JOBS_CACHE)
+        finally:
+            fcntl.flock(lfh, fcntl.LOCK_UN)
+
+
+def load_remote_jobs_cache() -> set[str]:
+    return set(load_cache_doc().get("jobs") or [])
+
+
+def add_remote_job_cache(cache_key: str) -> None:
+    def _add(doc: dict) -> None:
+        jobs = set(doc.get("jobs") or [])
+        jobs.add(cache_key)
+        doc["jobs"] = sorted(jobs)
+
+    update_cache_doc(_add)
+
+
+def discard_remote_jobs_cache(keys: list[str]) -> None:
+    def _rem(doc: dict) -> None:
+        jobs = set(doc.get("jobs") or [])
+        for k in keys:
+            jobs.discard(k)
+        doc["jobs"] = sorted(jobs)
+
+    update_cache_doc(_rem)
+
+
+def _edit_distance(a: str, b: str, max_dist: int = 2) -> int:
+    if abs(len(a) - len(b)) > max_dist:
+        return max_dist + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        row_min = i
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr.append(val)
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = curr
+    return prev[-1]
+
+
+def warn_similar_job_name(device: str, staging_root: str, job_id: str, known_jobs: set[str]) -> None:
+    prefix = f"{device}:{staging_root}/"
+    existing = [k[len(prefix) :] for k in known_jobs if k.startswith(prefix)]
+    if job_id in existing:
+        return
+    matches = [name for name in existing if 1 <= _edit_distance(job_id, name, 2) <= 2]
+    if matches:
+        sample = ", ".join(sorted(matches)[:3])
+        print(
+            f"[render-offload] Warning: new --job `{job_id}` is very similar to existing job(s): {sample} (typo?)",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def parse_shared_dir(raw: str | None) -> tuple[Path, str] | None:
+    if not raw:
+        return None
+    if ":" in raw and not Path(raw).exists():
+        local_part, name = raw.rsplit(":", 1)
+    else:
+        local_part, name = raw, Path(raw).resolve().name
+    local_path = Path(local_part).expanduser().resolve()
+    if not local_path.is_dir():
+        raise SystemExit(f"--shared-dir path is not a directory: {local_path}")
+    validate_job_name(name)
+    return local_path, name
+
+
+@contextlib.contextmanager
+def local_job_lock(job_id: str | None, wait_sec: int):
+    """Serializes cl sync + exec + pull for the same --job name on this client."""
+    if not job_id:
+        yield
+        return
+    JOB_LOCKS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = JOB_LOCKS_DIR / f"{job_id}.lock"
+    fh = lock_path.open("a+b")
+    deadline = time.monotonic() + max(0, wait_sec)
+    announced = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not announced:
+                    announced = True
+                    print(
+                        f"[render-offload] Waiting for local lock on --job `{job_id}` (another run is syncing/using it)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"Timed out waiting for local --job lock `{job_id}`")
+                time.sleep(0.5)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def cl_devices_map() -> dict[str, dict]:
+    try:
+        res = run_cmd([cl_bin(), "devices", "--json"], capture=True, check=True, timeout=15)
+        data = json.loads(res.stdout)
+        devices = data if isinstance(data, list) else data.get("devices", [])
+        out: dict[str, dict] = {}
+        for d in devices:
+            name = str(d.get("name", "")).split(".")[0].lower()
+            if name:
+                out[name] = d
+        return out
+    except Exception:
+        return {}
+
+
+def read_local_active_jobs() -> list[dict]:
+    if not ACTIVE_JOBS_DIR.is_dir():
+        return []
+    live = []
+    for f in sorted(ACTIVE_JOBS_DIR.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            wpid = int(data.get("worker_pid") or data.get("pid") or 0)
+            os.kill(wpid, 0)
+            live.append(data)
+        except Exception:
+            f.unlink(missing_ok=True)
+    return live
+
+
+def local_generation() -> int | None:
+    # Same per-user admission record as cl pool and render-worker.py.
+    try:
+        state = json.loads((ACTIVE_JOBS_DIR.parent / "pool-participation.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    if isinstance(state, dict) and state.get("enabled") is True:
+        generation = state.get("generation")
+        if type(generation) is int and 0 <= generation < 2**64:
+            return generation
+    return None
+
+
+def room_available(st: dict) -> bool:
+    return bool(st.get("online") and st.get("hosting") and not st.get("error") and st.get("pool_enabled", True))
+
+
+def probe_local(cfg: dict) -> dict:
+    w = cfg["workers"]["ubuntu"]
+    lock_path = Path(os.path.expanduser(w["lock_path"]))
+    busy = False
+    if lock_path.exists():
+        with lock_path.open("rb") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except BlockingIOError:
+                busy = True
+
+    ram_total = ram_free = None
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                ram_total = int(line.split()[1]) // 1024
+            elif line.startswith("MemAvailable:"):
+                ram_free = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+
+    gpu = None
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.free,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            if len(parts) >= 5:
+                gpu = {
+                    "name": parts[0],
+                    "util_pct": int(float(parts[1])),
+                    "vram_used_mib": int(float(parts[2])),
+                    "vram_free_mib": int(float(parts[3])),
+                    "vram_total_mib": int(float(parts[4])),
+                }
+        except Exception:
+            pass
+
+    rubicon_entry = RUBICON_SRC_LOCAL / "src" / "model-render.ts"
+    renderers = {
+        "blender": shutil.which("blender"),
+        "bob": shutil.which("bob"),
+        "cargo": shutil.which("cargo"),
+        "ffmpeg": shutil.which("ffmpeg"),
+        "ffprobe": shutil.which("ffprobe"),
+        "magick": shutil.which("magick"),
+        "gltfpack": shutil.which("gltfpack"),
+        "gltf-transform": shutil.which("gltf-transform"),
+        "g++": shutil.which("g++"),
+        "node": shutil.which("node"),
+        "python3": shutil.which("python3"),
+        "uv": shutil.which("uv"),
+        "rubicon": str(rubicon_entry) if rubicon_entry.is_file() else None,
+    }
+    return {
+        "name": "ubuntu",
+        "pool_enabled": local_generation() is not None,
+        "device": w["device"],
+        "os": "linux",
+        "online": True,
+        "hosting": True,
+        "path": "local",
+        "hostname": socket.gethostname(),
+        "cpu_count": os.cpu_count(),
+        "load_1m": round(os.getloadavg()[0], 2),
+        "ram_total_mib": ram_total,
+        "ram_free_mib": ram_free,
+        "disk_free_mib": shutil.disk_usage(HOME).free // MIB,
+        "gpu": gpu,
+        "lock": str(lock_path),
+        "busy": busy,
+        "active_jobs": read_local_active_jobs(),
+        "weight": w.get("weight", 0.27),
+        "renderers": renderers,
+    }
+
+
+def worker_json_call(device: str, worker_args: str, *, timeout: int = 30) -> dict:
+    marker = "__WORKER_JSON_OK__"
+    cmd = rf'py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" {worker_args} && echo {marker}'
+    res = run_cmd([cl_bin(), "run", device, cmd], capture=True, check=False, timeout=timeout)
+    raw_all = res.stdout.split(marker)[0].strip()
+    start = raw_all.find("{")
+    if res.returncode != 0:
+        if start != -1:
+            try:
+                parsed = json.loads(raw_all[start:])
+                if isinstance(parsed, dict) and (parsed.get("ambiguous") or parsed.get("not_found") or parsed.get("error")):
+                    parsed.setdefault("_exit_code", res.returncode)
+                    return parsed
+            except Exception:
+                pass
+        raise RuntimeError((res.stderr or res.stdout).strip()[:400] or f"exit {res.returncode}")
+    if start == -1:
+        raise RuntimeError(f"Unexpected worker output: {raw_all[:200]}")
+    return json.loads(raw_all[start:])
+
+
+def probe_remote(cfg: dict, name: str, devices: dict[str, dict]) -> dict:
+    w = cfg["workers"][name]
+    dev_name = w["device"]
+    dev_info = devices.get(dev_name.lower(), {})
+    app = str(dev_info.get("computer_link") or dev_info.get("app") or "")
+    hosting = app.startswith("hosting")
+    path_label = str(dev_info.get("path") or "unknown")
+    online = bool(dev_info.get("online")) if "online" in dev_info else (
+        path_label != "offline" and bool(dev_info.get("address"))
+    )
+    base = {
+        "name": name,
+        "device": dev_name,
+        "os": w.get("os", "windows"),
+        "online": online,
+        "hosting": hosting,
+        "path": path_label,
+        "app": app or "-",
+        "weight": w.get("weight", 0.73),
+        "busy": None,
+        "gpu": None,
+        "active_jobs": [],
+        "renderers": {},
+    }
+    if not online:
+        return base
+    try:
+        payload = worker_json_call(dev_name, "status", timeout=20)
+        base.update(payload)
+        return base
+    except Exception as exc:
+        base["error"] = str(exc)
+        return base
+
+
+def gather_status(cfg: dict) -> dict[str, dict]:
+    devices = cl_devices_map()
+    results: dict[str, dict] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_local = pool.submit(probe_local, cfg)
+        f_remote = pool.submit(probe_remote, cfg, "room-pc", devices)
+        results["ubuntu"] = f_local.result()
+        results["room-pc"] = f_remote.result()
+    return results
+
+
+BLENDER_POOLING_DISABLED_MSG = (
+    "Blender jobs cannot be pooled or split across machines; "
+    "delegate a single Blender job with `render-offload blender`, "
+    "`render-offload run`, or `render-offload submit` instead."
+)
+
+
+def _is_blender_token(raw: str) -> bool:
+    trimmed = raw.strip("\"'{}();,")
+    if not trimmed:
+        return False
+    if "=" in trimmed:
+        _, rhs = trimmed.split("=", 1)
+        if _is_blender_token(rhs):
+            return True
+    low = trimmed.lower()
+    if low.endswith(".blend") or "bpy.ops." in low:
+        return True
+    name = low.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = name[:-4] if name.endswith(".exe") else name
+    if stem in ("blender", "blender-launcher"):
+        return True
+    return stem.startswith("blender-") and len(stem) > len("blender-") and stem[len("blender-")].isdigit()
+
+
+def is_blender_job(
+    argv: list[str] | None = None,
+    *,
+    kind: str | None = None,
+    files: list[Path | str] | None = None,
+) -> bool:
+    if (kind or "").strip().lower() == "blender":
+        return True
+    for f in files or []:
+        if str(f).lower().endswith(".blend"):
+            return True
+    for tok in argv or []:
+        s = str(tok)
+        if _is_blender_token(s) or any(_is_blender_token(part) for part in s.split()):
+            return True
+    return False
+
+
+def is_remote_only_in_auto(
+    argv: list[str] | None = None,
+    kind: str | None = None,
+    required_renderer: str | None = None,
+) -> bool:
+    """Rendering, baking, and Unreal jobs must never silently fall back to low-RAM Ubuntu in `auto`."""
+    k = (kind or "").strip().lower()
+    if k in ("render", "blender", "bake", "unreal"):
+        return True
+    if (required_renderer or "").strip().lower() == "blender":
+        return True
+    if is_blender_job(argv, kind=kind):
+        return True
+    for tok in argv or []:
+        low = str(tok).lower()
+        if any(m in low for m in ("unrealeditor", "unrealbuildtool", "runuat", ".uproject")) or low.endswith("/ue.sh") or low == "ue.sh":
+            return True
+    return False
+
+
+def pick_worker(
+    statuses: dict[str, dict],
+    *,
+    requested: str,
+    min_free_mib: int,
+    min_vram_mib: int,
+    required_renderer: str | None = None,
+    argv: list[str] | None = None,
+    kind: str | None = None,
+) -> str:
+    if requested != "auto":
+        st = statuses[requested]
+        if not st.get("pool_enabled", True):
+            raise SystemExit(f"Target `{requested}` is out of the compute pool.")
+        if not st.get("online"):
+            raise SystemExit(f"Target `{requested}` is offline.")
+        if requested != "ubuntu" and not st.get("hosting"):
+            raise SystemExit(
+                f"Target `{requested}` is not hosting Computer Link (needed for file sync)."
+            )
+        return requested
+
+    def eligible(st: dict) -> tuple[bool, str]:
+        if not st.get("pool_enabled", True):
+            return False, "out of pool"
+        if not st.get("online"):
+            return False, "offline"
+        if st["name"] != "ubuntu" and not st.get("hosting"):
+            return False, "not hosting"
+        if st.get("error"):
+            return False, f"worker error: {st['error']}"
+        if required_renderer and not (st.get("renderers") or {}).get(required_renderer):
+            return False, f"missing renderer {required_renderer}"
+        ram_free = st.get("ram_free_mib")
+        if ram_free is not None and ram_free < min_free_mib:
+            return False, f"low RAM ({ram_free} MiB)"
+        if min_vram_mib > 0:
+            gpu = st.get("gpu") or {}
+            vram_total = gpu.get("vram_total_mib", 0)
+            if vram_total < min_vram_mib:
+                return False, f"VRAM {vram_total} MiB < {min_vram_mib} MiB"
+        return True, "ok"
+
+    room = statuses["room-pc"]
+    ubu = statuses["ubuntu"]
+    room_ok, room_why = eligible(room)
+    ubu_ok, _ = eligible(ubu)
+
+    if is_remote_only_in_auto(argv=argv, kind=kind, required_renderer=required_renderer):
+        if room_available(room) and (not required_renderer or (room.get("renderers") or {}).get(required_renderer)):
+            return "room-pc"
+        raise SystemExit(
+            f"Remote worker `room-pc` is unavailable ({room_why}). "
+            "Auto-routing will not fall back to this Ubuntu PC for rendering, baking, or Unreal jobs; "
+            "wait for room-pc or pass `--target ubuntu` explicitly."
+        )
+
+    if room_ok and not ubu_ok:
+        return "room-pc"
+    if ubu_ok and not room_ok:
+        return "ubuntu"
+    if not room_ok and not ubu_ok:
+        if not ubu.get("pool_enabled", True):
+            raise SystemExit("No eligible pool worker")
+        return "ubuntu"
+
+    room_busy = bool(room.get("busy")) or int(room.get("queued_jobs") or 0) > 0
+    ubu_busy = bool(ubu.get("busy"))
+    ubu_ram = ubu.get("ram_free_mib")
+    room_ram = room.get("ram_free_mib")
+    if (ubu_busy or (ubu_ram is not None and ubu_ram < 6144)) and not room_busy:
+        if room_ram is None or room_ram >= max(min_free_mib, 4096):
+            return "room-pc"
+    if room_busy and not ubu_busy and (ubu_ram is None or ubu_ram >= max(min_free_mib, 6144)):
+        return "ubuntu"
+
+    room_gpu_util = (room.get("gpu") or {}).get("util_pct", 0)
+    ubu_gpu_util = (ubu.get("gpu") or {}).get("util_pct", 0)
+    if room_gpu_util < 60:
+        return "room-pc"
+    if ubu_gpu_util < room_gpu_util:
+        return "ubuntu"
+    return "room-pc"
+
+
+def resolve_target(
+    cfg: dict,
+    *,
+    requested: str,
+    min_free_mib: int,
+    min_vram_mib: int,
+    required_renderer: str | None = None,
+    argv: list[str] | None = None,
+    kind: str | None = None,
+) -> str:
+    check_target_allowed(cfg, requested)
+    if requested == "ubuntu":
+        if local_generation() is None:
+            raise SystemExit("This computer is out of the compute pool")
+        return requested
+    statuses = gather_status(cfg)
+    return pick_worker(
+        statuses,
+        requested=requested,
+        min_free_mib=min_free_mib,
+        min_vram_mib=min_vram_mib,
+        required_renderer=required_renderer,
+        argv=argv,
+        kind=kind,
+    )
+
+
+def ensure_remote_worker(device: str, via: str) -> None:
+    if not WORKER_SCRIPT_LOCAL.is_file():
+        raise SystemExit(f"Missing local worker template: {WORKER_SCRIPT_LOCAL}")
+    run_cmd(
+        [
+            cl_bin(),
+            "send",
+            device,
+            str(WORKER_SCRIPT_LOCAL),
+            "--to",
+            ".local/bin",
+            "--replace",
+            "--via",
+            via,
+        ],
+        capture=True,
+        check=True,
+    )
+
+
+RUBICON_STANDALONE_FILES = (
+    "package.json",
+    "src/model-render.ts",
+    "src/model-meta.ts",
+    "src/ffmpeg.ts",
+    "src/encoders.ts",
+    "src/idle.ts",
+    "src/config.ts",
+    "web/model-3d.js",
+    "web/model-prewarm.html",
+    "web/model-prewarm.js",
+)
+
+
+def compute_rubicon_fingerprint() -> str:
+    h = hashlib.sha256()
+    for rel in RUBICON_STANDALONE_FILES:
+        p = RUBICON_SRC_LOCAL / rel
+        if p.is_file():
+            st = p.stat()
+            h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+    vendor = RUBICON_SRC_LOCAL / "web" / "vendor"
+    if vendor.is_dir():
+        for f in sorted(vendor.rglob("*")):
+            if f.is_file():
+                st = f.stat()
+                h.update(f"{f.relative_to(RUBICON_SRC_LOCAL)}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def ensure_remote_rubicon(device: str, via: str, *, force: bool = False) -> None:
+    """Sync ONLY Rubicon's standalone 3D renderer code (never private library data)."""
+    if not (RUBICON_SRC_LOCAL / "src" / "model-render.ts").is_file():
+        raise SystemExit(f"Rubicon model-render.ts not found under {RUBICON_SRC_LOCAL}")
+
+    fp = compute_rubicon_fingerprint()
+    if not force and load_cache_doc().get("rubicon_hash") == fp:
+        return
+
+    stage = Path(tempfile.mkdtemp(prefix="rubicon-runtime-"))
+    try:
+        (stage / "src").mkdir(parents=True, exist_ok=True)
+        (stage / "web").mkdir(parents=True, exist_ok=True)
+        for rel in RUBICON_STANDALONE_FILES:
+            src = RUBICON_SRC_LOCAL / rel
+            if src.is_file():
+                dst = stage / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        vendor_src = RUBICON_SRC_LOCAL / "web" / "vendor"
+        if vendor_src.is_dir():
+            shutil.copytree(vendor_src, stage / "web" / "vendor")
+
+        run_cmd(
+            [cl_bin(), "run", device, r'if not exist "%USERPROFILE%\cl-renders" mkdir "%USERPROFILE%\cl-renders" && echo OK'],
+            capture=True,
+            check=True,
+        )
+        run_cmd(
+            [
+                cl_bin(),
+                "sync",
+                device,
+                str(stage),
+                "cl-renders/rubicon-runtime",
+                "--delete",
+                "--via",
+                via,
+            ],
+            capture=True,
+            check=True,
+        )
+        update_cache_doc(lambda doc: doc.__setitem__("rubicon_hash", fp))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def effective_excludes(custom: list[str], no_defaults: bool) -> list[str]:
+    out = [] if no_defaults else list(DEFAULT_SYNC_EXCLUDES)
+    for pat in custom:
+        if pat not in out:
+            out.append(pat)
+    return out
+
+
+def infer_kind_from_argv(argv: list[str], explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    stem = Path(argv[0]).stem.lower() if argv else ""
+    if stem in ("blender", "bob", "magick", "node"):
+        return "render"
+    if stem in ("ffmpeg", "ffprobe"):
+        return "encode"
+    if stem in ("cargo", "rustc", "g++", "gcc", "clang", "clang++", "cmake", "ninja"):
+        return "build"
+    return "compute"
+
+
+def run_on_ubuntu(
+    cfg: dict,
+    *,
+    argv: list[str],
+    sync_ins: list[Path],
+    files: list[Path],
+    out_dir: Path | None,
+    cwd: str | None,
+    env_extra: dict[str, str],
+    wait_sec: int,
+    min_free_mib: int,
+    min_disk_mib: int,
+    job_name: str | None = None,
+    kind: str | None = None,
+    shared_dir: str | None = None,
+    timeout_sec: int | None = None,
+) -> int:
+    generation = local_generation()
+    if generation is None:
+        raise SystemExit("This computer is out of the compute pool")
+    w = cfg["workers"]["ubuntu"]
+    lock_path = Path(os.path.expanduser(w["lock_path"]))
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ACTIVE_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+    work_dir = Path(tempfile.mkdtemp(prefix="render-local-"))
+    in_dir = work_dir / "in"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    effective_out = out_dir.resolve() if out_dir else (work_dir / "out")
+    effective_out.mkdir(parents=True, exist_ok=True)
+
+    job_label = job_name or f"local-{Path(argv[0]).stem if argv else 'job'}"
+    run_id = f"{job_label}-{uuid.uuid4().hex[:6]}"
+    active_file = ACTIVE_JOBS_DIR / f"{run_id}.json"
+    cancel_file = ACTIVE_JOBS_DIR / f"{run_id}.cancel"
+    t_start = time.monotonic()
+    rc = 1
+
+    try:
+        for d in sync_ins:
+            d = d.resolve()
+            if len(sync_ins) == 1 and not files:
+                for item in d.iterdir():
+                    (in_dir / item.name).symlink_to(item)
+            else:
+                (in_dir / d.name).symlink_to(d)
+        for f in files:
+            f = f.resolve()
+            (in_dir / f.name).symlink_to(f)
+
+        shared_parsed = parse_shared_dir(shared_dir)
+        shared_path_str = str(shared_parsed[0]) if shared_parsed else str(work_dir)
+        placeholders = {
+            "in": str(in_dir),
+            "out": str(effective_out),
+            "work": str(work_dir),
+            "shared": shared_path_str,
+            "mount": str(ROOM_PC_MOUNT_LOCAL),
+            "rubicon": str(RUBICON_SRC_LOCAL),
+            "python": shutil.which("python3") or sys.executable,
+            "blender": shutil.which("blender") or "blender",
+            "bob": shutil.which("bob") or "bob",
+            "ffmpeg": shutil.which("ffmpeg") or "ffmpeg",
+            "magick": shutil.which("magick") or "magick",
+            "node": shutil.which("node") or "node",
+            "cargo": shutil.which("cargo") or "cargo",
+        }
+
+        def expand(s: str) -> str:
+            for k, v in placeholders.items():
+                s = s.replace("{" + k + "}", v)
+            return s
+
+        resolved_argv = [expand(a) for a in argv]
+        if resolved_argv and resolved_argv[0] in ("python", "python3"):
+            resolved_argv[0] = placeholders["python"]
+        resolved_cwd = expand(cwd) if cwd else str(work_dir)
+        env = os.environ.copy()
+        env["RENDER_IN"] = str(in_dir)
+        env["RENDER_OUT"] = str(effective_out)
+        env["RENDER_WORK"] = str(work_dir)
+        env["RENDER_SHARED"] = shared_path_str
+        env["RENDER_MOUNT"] = str(ROOM_PC_MOUNT_LOCAL)
+        env["RENDER_RUBICON"] = str(RUBICON_SRC_LOCAL)
+        env.update({k: expand(v) for k, v in env_extra.items()})
+
+        with lock_path.open("a+b") as fh:
+            deadline = time.monotonic() + max(0, wait_sec)
+            while True:
+                if local_generation() != generation:
+                    raise SystemExit("This computer left the compute pool while waiting")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SystemExit(f"Ubuntu busy: {lock_path}")
+                    time.sleep(0.5)
+            try:
+                st = probe_local(cfg)
+                if st["ram_free_mib"] is not None and st["ram_free_mib"] < min_free_mib:
+                    raise SystemExit(
+                        f"Insufficient RAM on ubuntu: {st['ram_free_mib']} MiB < {min_free_mib} MiB"
+                    )
+                if st["disk_free_mib"] < min_disk_mib:
+                    raise SystemExit(
+                        f"Insufficient disk on ubuntu: {st['disk_free_mib']} MiB < {min_disk_mib} MiB"
+                    )
+                print(f"[render-offload] Running locally on ubuntu: {' '.join(resolved_argv)}", flush=True)
+                with (ACTIVE_JOBS_DIR.parent / "pool-launch.lock").open("a+b") as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    if local_generation() != generation:
+                        raise SystemExit("This computer left the compute pool while waiting")
+                    proc = subprocess.Popen(resolved_argv, cwd=resolved_cwd, env=env, start_new_session=True)
+                    active_file.write_text(
+                        json.dumps(
+                            {
+                                "run_id": run_id,
+                                "job": job_label,
+                                "kind": infer_kind_from_argv(resolved_argv, kind),
+                                "lane": "heavy",
+                                "pid": proc.pid,
+                                "pool_worker": True,
+                                "worker_pid": os.getpid(),
+                                "started_ms": int(time.time() * 1000),
+                                "cmd": " ".join(resolved_argv)[:200],
+                                "cancel_file": str(cancel_file),
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                canceled = False
+                timed_out = False
+                exec_deadline = (time.monotonic() + timeout_sec) if timeout_sec and timeout_sec > 0 else None
+                while proc.poll() is None:
+                    if cancel_file.exists():
+                        canceled = True
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except OSError:
+                            proc.terminate()
+                        break
+                    if exec_deadline is not None and time.monotonic() >= exec_deadline:
+                        timed_out = True
+                        print(f"[render-offload] Timeout ({timeout_sec}s) reached; terminating process tree.", file=sys.stderr, flush=True)
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except OSError:
+                            proc.terminate()
+                        for _ in range(15):
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.1)
+                        if proc.poll() is None:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                proc.kill()
+                        break
+                    time.sleep(0.2)
+                rc = 130 if canceled else (124 if timed_out else proc.wait())
+                return rc
+            finally:
+                active_file.unlink(missing_ok=True)
+                cancel_file.unlink(missing_ok=True)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        append_history(
+            {
+                "job": job_label,
+                "run_id": run_id,
+                "target": "ubuntu",
+                "kind": infer_kind_from_argv(argv, kind),
+                "total_s": round(time.monotonic() - t_start, 2),
+                "exit_code": rc,
+            }
+        )
+
+
+def stage_on_room_pc(
+    cfg: dict,
+    *,
+    argv: list[str],
+    sync_ins: list[Path],
+    files: list[Path],
+    job_name: str | None,
+    via: str,
+    cwd: str | None,
+    env_extra: dict[str, str],
+    wait_sec: int,
+    min_free_mib: int,
+    min_disk_mib: int,
+    lock_mode: str = "auto",
+    py_env: str | None = None,
+    py_deps: list[str] | None = None,
+    excludes: list[str] | None = None,
+    sync_delete: bool = False,
+    checksum: bool = False,
+    kind: str | None = None,
+    clear_out: bool = True,
+    shared_dir: str | None = None,
+    seed_from: str | None = None,
+    gpu_slots: int = 1,
+    whole_gpu: bool = False,
+    timeout_sec: int | None = None,
+    out_subdir: str | None = None,
+    skip_job_lock: bool = False,
+    skip_inputs: bool = False,
+) -> dict:
+    """Stages inputs and a per-run spec JSON onto room-pc; returns staging metadata."""
+    validate_job_name(job_name)
+    if seed_from:
+        validate_job_name(seed_from)
+    w = cfg["workers"]["room-pc"]
+    device = w["device"]
+    staging_root = w.get("staging_root", "cl-renders")
+    ephemeral = job_name is None
+    job_id = job_name or f"job-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    run_id = f"{job_id}-{uuid.uuid4().hex[:6]}"
+    remote_job_rel = f"{staging_root}/{job_id}"
+    remote_job_win = rf"%USERPROFILE%\{staging_root}\{job_id}"
+    cache_key = f"{device}:{remote_job_rel}"
+    shared_parsed = parse_shared_dir(shared_dir)
+    shared_name = shared_parsed[1] if shared_parsed else None
+    effective_out_subdir = out_subdir or f"runs/{run_id}/out"
+    staged_in_rel: str | None = None
+    remote_in_rel = f"{remote_job_rel}/in"
+    remote_now_ms: int | None = None
+
+    def prepare_remote_dirs() -> None:
+        nonlocal staged_in_rel, remote_in_rel, remote_now_ms
+        shared_flag = f' --shared "{shared_name}"' if shared_name else ""
+        try:
+            prep = worker_json_call(
+                device,
+                f'prepare-stage "{job_id}" "{run_id}"{shared_flag}',
+                timeout=30,
+            )
+            if prep.get("in_rel"):
+                remote_in_rel = str(prep["in_rel"])
+            staged_in_rel = prep.get("staged_in_rel")
+            if isinstance(prep.get("now_ms"), int):
+                remote_now_ms = int(prep["now_ms"])
+            if not ephemeral:
+                add_remote_job_cache(cache_key)
+            return
+        except Exception as exc:
+            if "Compute pool is off" in str(exc):
+                raise SystemExit(str(exc)) from exc
+        parts = [
+            rf'(if not exist "{remote_job_win}\in" mkdir "{remote_job_win}\in")',
+            rf'(if not exist "{remote_job_win}\runs\{run_id}\out" mkdir "{remote_job_win}\runs\{run_id}\out")',
+        ]
+        if shared_name:
+            shared_win = rf"%USERPROFILE%\{staging_root}\_shared\{shared_name}"
+            parts.append(rf'(if not exist "{shared_win}" mkdir "{shared_win}")')
+        mkdir_cmd = " & ".join(parts) + " && echo __MKDIR_OK__"
+        run_cmd([cl_bin(), "run", "--via", via, device, mkdir_cmd], capture=True, check=True)
+        if not ephemeral:
+            add_remote_job_cache(cache_key)
+
+    known_jobs = load_remote_jobs_cache() if not ephemeral else set()
+    if not ephemeral and job_name:
+        warn_similar_job_name(device, staging_root, job_id, known_jobs)
+    have_cached_dirs = (not ephemeral) and (cache_key in known_jobs)
+    if not skip_inputs:
+        prepare_remote_dirs()
+        if not have_cached_dirs and seed_from and seed_from != job_id:
+            try:
+                seeded = worker_json_call(device, f'seed "{seed_from}" "{job_id}"', timeout=60)
+                if seeded.get("seeded"):
+                    print(
+                        f"[render-offload] Seeded `{job_id}` from `{seed_from}` on {device} "
+                        f"({seeded.get('files', 0)} files, {seeded.get('mb', 0)} MB)...",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[render-offload] Warning: --seed-from `{seed_from}` failed ({exc}); uploading normally.", file=sys.stderr, flush=True)
+
+    spec_filename = f"job.{run_id}.json"
+
+    def upload_inputs_and_spec() -> None:
+        if not skip_inputs:
+            if shared_parsed is not None:
+                s_local, s_name = shared_parsed
+                s_rel = f"{staging_root}/_shared/{s_name}"
+                s_argv = [cl_bin(), "sync", device, str(s_local), s_rel, "--via", via]
+                if checksum:
+                    s_argv.append("--verify")
+                for pat in excludes or []:
+                    s_argv.extend(["--exclude", pat])
+                print(f"[render-offload] Syncing shared {s_local} -> {device}:~/{s_rel} (via {via})...", flush=True)
+                run_cmd(s_argv, check=True)
+
+            for d in sync_ins:
+                d = d.resolve()
+                if not d.is_dir():
+                    raise SystemExit(f"--sync-in path is not a directory: {d}")
+                target_rel = (
+                    remote_in_rel
+                    if (len(sync_ins) == 1 and not files)
+                    else f"{remote_in_rel}/{d.name}"
+                )
+                sync_argv = [cl_bin(), "sync", device, str(d), target_rel, "--via", via, "--fresh-mtime"]
+                if checksum:
+                    sync_argv.append("--verify")
+                if sync_delete and not staged_in_rel:
+                    sync_argv.append("--delete")
+                for pat in excludes or []:
+                    sync_argv.extend(["--exclude", pat])
+                print(f"[render-offload] Syncing {d} -> {device}:~/{target_rel} (via {via})...", flush=True)
+                res = run_cmd(sync_argv, check=False)
+                if res.returncode != 0 and "--fresh-mtime" in sync_argv:
+                    # Fallback if talking to an older `cl` binary before `--fresh-mtime`.
+                    sync_argv.remove("--fresh-mtime")
+                    run_cmd(sync_argv, check=True)
+                elif res.returncode != 0:
+                    raise subprocess.CalledProcessError(res.returncode, sync_argv)
+
+            if files:
+                resolved_files = [str(f.resolve()) for f in files]
+                print(
+                    f"[render-offload] Sending {len(resolved_files)} file(s) -> {device}:~/{remote_in_rel} (via {via})...",
+                    flush=True,
+                )
+                run_cmd(
+                    [
+                        cl_bin(),
+                        "send",
+                        device,
+                        *resolved_files,
+                        "--to",
+                        remote_in_rel,
+                        "--replace",
+                        "--via",
+                        via,
+                    ],
+                    check=True,
+                )
+
+        spec = {
+            "job_name": job_id,
+            "run_id": run_id,
+            "owner": os.environ.get("CL_JOB_OWNER") or os.environ.get("T3_THREAD_TITLE") or os.environ.get("USER") or "render-offload",
+            "kind": infer_kind_from_argv(argv, kind),
+            "argv": argv,
+            "cwd": cwd or "{work}",
+            "env": env_extra,
+            "wait_lock": wait_sec,
+            "timeout_secs": timeout_sec if timeout_sec and timeout_sec > 0 else None,
+            "min_free_mib": min_free_mib,
+            "min_disk_mib": min_disk_mib,
+            "lock_mode": lock_mode,
+            "gpu_slots": max(1, min(2, int(gpu_slots))),
+            "whole_gpu": bool(whole_gpu),
+            "py_env": py_env,
+            "py_deps": py_deps or [],
+            "clear_out": clear_out,
+            "shared_name": shared_name,
+            "out_subdir": effective_out_subdir,
+            "staged_in_rel": staged_in_rel,
+            "staged_in_delete": bool(sync_delete and staged_in_rel),
+            "staged_in_excludes": list(excludes or []) if staged_in_rel else [],
+            "skip_job_lock": skip_job_lock,
+        }
+        tmp_spec = Path(tempfile.mkdtemp(prefix="render-spec-"))
+        try:
+            spec_path = tmp_spec / spec_filename
+            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+            run_cmd(
+                [
+                    cl_bin(),
+                    "send",
+                    device,
+                    str(spec_path),
+                    "--to",
+                    remote_job_rel,
+                    "--replace",
+                    "--via",
+                    via,
+                ],
+                capture=True,
+                check=True,
+            )
+        finally:
+            shutil.rmtree(tmp_spec, ignore_errors=True)
+
+    t0 = time.monotonic()
+    try:
+        upload_inputs_and_spec()
+    except subprocess.CalledProcessError:
+        if not have_cached_dirs:
+            raise
+        prepare_remote_dirs()
+        upload_inputs_and_spec()
+
+    return {
+        "device": device,
+        "job_id": job_id,
+        "run_id": run_id,
+        "ephemeral": ephemeral,
+        "remote_job_rel": remote_job_rel,
+        "remote_job_win": remote_job_win,
+        "out_subdir": effective_out_subdir,
+        "spec_win": rf"{remote_job_win}\{spec_filename}",
+        "sync_in_s": time.monotonic() - t0,
+        "kind": infer_kind_from_argv(argv, kind),
+    }
+
+
+def run_on_room_pc(
+    cfg: dict,
+    *,
+    argv: list[str],
+    sync_ins: list[Path],
+    files: list[Path],
+    out_dir: Path | None,
+    job_name: str | None,
+    via: str,
+    cwd: str | None,
+    env_extra: dict[str, str],
+    wait_sec: int,
+    min_free_mib: int,
+    min_disk_mib: int,
+    keep_remote: bool,
+    lock_mode: str = "auto",
+    py_env: str | None = None,
+    py_deps: list[str] | None = None,
+    excludes: list[str] | None = None,
+    sync_delete: bool = False,
+    checksum: bool = False,
+    kind: str | None = None,
+    clear_out: bool = True,
+    shared_dir: str | None = None,
+    seed_from: str | None = None,
+    gpu_slots: int = 1,
+    whole_gpu: bool = False,
+    timeout_sec: int | None = None,
+    out_subdir: str | None = None,
+    skip_job_lock: bool = False,
+    skip_inputs: bool = False,
+    pull_lock: threading.Lock | None = None,
+) -> int:
+    lock_ctx = contextlib.nullcontext() if skip_job_lock else local_job_lock(job_name, wait_sec)
+    with lock_ctx:
+        staged = stage_on_room_pc(
+            cfg,
+            argv=argv,
+            sync_ins=sync_ins,
+            files=files,
+            job_name=job_name,
+            via=via,
+            cwd=cwd,
+            env_extra=env_extra,
+            wait_sec=wait_sec,
+            min_free_mib=min_free_mib,
+            min_disk_mib=min_disk_mib,
+            lock_mode=lock_mode,
+            py_env=py_env,
+            py_deps=py_deps,
+            excludes=excludes,
+            sync_delete=sync_delete,
+            checksum=checksum,
+            kind=kind,
+            clear_out=clear_out,
+            shared_dir=shared_dir,
+            seed_from=seed_from,
+            gpu_slots=gpu_slots,
+            whole_gpu=whole_gpu,
+            timeout_sec=timeout_sec,
+            out_subdir=out_subdir,
+            skip_job_lock=skip_job_lock,
+            skip_inputs=skip_inputs,
+        )
+        device = staged["device"]
+        run_id = staged["run_id"]
+        print(
+            f"[render-offload] Dispatching `{staged['job_id']}` ({run_id}) to {device} "
+            f"(upload {staged['sync_in_s']:.1f}s)...",
+            flush=True,
+        )
+
+        t1 = time.monotonic()
+        exec_cmd = (
+            rf'py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" exec '
+            rf'"{staged["spec_win"]}" --run-id "{run_id}" && echo __RENDER_OK__'
+        )
+        metrics: dict = {}
+        rc = 130
+        try:
+            proc = subprocess.Popen(
+                [cl_bin(), "run", "--via", via, device, exec_cmd],
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                if line.startswith("__RENDER_METRICS__ "):
+                    try:
+                        metrics = json.loads(line[len("__RENDER_METRICS__ ") :].strip())
+                    except Exception:
+                        pass
+                else:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            out_hint = f" --out {out_dir}" if out_dir else ""
+            print(
+                f"\n[render-offload] Interrupted! Remote job `{run_id}` may still finish on {device}.\n"
+                f"  Collect output later: render-offload collect {run_id}{out_hint}\n"
+                f"  Or cancel remotely:   render-offload cancel {run_id}",
+                file=sys.stderr,
+                flush=True,
+            )
+            rc = 130
+        render_s = time.monotonic() - t1
+        lock_wait_s = float(metrics.get("lock_wait_s") or 0.0)
+        exec_only_s = float(metrics.get("exec_s")) if "exec_s" in metrics else max(0.0, render_s - lock_wait_s)
+
+        pull_s = 0.0
+        effective_out_sub = staged.get("out_subdir") or out_subdir
+        remote_out_rel = f"{staged['remote_job_rel']}/{effective_out_sub}" if effective_out_sub else f"{staged['remote_job_rel']}/out"
+        if rc != 130 and out_dir is not None:
+            out_dir = out_dir.resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            t2 = time.monotonic()
+            print(
+                f"[render-offload] Pulling outputs {device}:~/{remote_out_rel} -> {out_dir}...",
+                flush=True,
+            )
+            pull_ctx = pull_lock if pull_lock is not None else contextlib.nullcontext()
+            with pull_ctx:
+                run_cmd(
+                    [
+                        cl_bin(),
+                        "sync",
+                        device,
+                        str(out_dir),
+                        remote_out_rel,
+                        "--pull",
+                        "--via",
+                        via,
+                    ],
+                    check=(rc == 0),
+                )
+            pull_s = time.monotonic() - t2
+            wait_note = f", wait {lock_wait_s:.1f}s" if lock_wait_s >= 0.5 else ""
+            if rc == 0:
+                print(
+                    f"[render-offload] Done on {device}: exec {exec_only_s:.1f}s{wait_note}, pull {pull_s:.1f}s",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[render-offload] Remote exit={rc} on {device} ({render_s:.1f}s, pulled partial outputs)",
+                    flush=True,
+                )
+            if out_subdir:
+                out_sub_win = rf"{staged['remote_job_win']}\{out_subdir.replace('/', chr(92))}"
+                run_cmd([cl_bin(), "run", "--via", via, device, rf'rmdir /s /q "{out_sub_win}" 2>nul & echo OK'], capture=True, check=False)
+        elif rc != 130:
+            print(
+                f"[render-offload] Remote exit={rc} on {device} ({render_s:.1f}s)",
+                flush=True,
+            )
+
+        if staged["ephemeral"] and not keep_remote and rc != 130:
+            clean_cmd = rf'rmdir /s /q "{staged["remote_job_win"]}" 2>nul & echo __CLEANED__'
+            run_cmd([cl_bin(), "run", "--via", via, device, clean_cmd], capture=True, check=False)
+
+        append_history(
+            {
+                "job": staged["job_id"],
+                "run_id": run_id,
+                "target": "room-pc",
+                "kind": staged["kind"],
+                "upload_s": round(staged["sync_in_s"], 2),
+                "lock_wait_s": round(lock_wait_s, 2),
+                "exec_s": round(exec_only_s, 2),
+                "pull_s": round(pull_s, 2),
+                "total_s": round(staged["sync_in_s"] + render_s + pull_s, 2),
+                "exit_code": rc,
+            }
+        )
+        return rc
+
+
+def cmd_status(args: argparse.Namespace, cfg: dict) -> int:
+    statuses = gather_status(cfg)
+    if args.json:
+        print(json.dumps({"workers": statuses, "excluded": cfg.get("excluded", [])}, indent=2))
+        return 0
+
+    print("Render offload pool (only ubuntu + room-pc; excluded:", ", ".join(cfg.get("excluded", [])) or "none", ")")
+    print()
+    for name in ("ubuntu", "room-pc"):
+        st = statuses[name]
+        gpu = st.get("gpu") or {}
+        gpu_str = (
+            f"{gpu['name']} ({gpu['util_pct']}% util, {gpu['vram_free_mib']}/{gpu['vram_total_mib']} MiB VRAM free)"
+            if gpu
+            else "no nvidia-smi"
+        )
+        ram_str = (
+            f"{st.get('ram_free_mib')}/{st.get('ram_total_mib')} MiB RAM free"
+            if st.get("ram_free_mib") is not None
+            else "RAM unknown"
+        )
+        state = "BUSY (locked)" if st.get("busy") else ("READY" if st.get("online") else "OFFLINE")
+        cpu_used = st.get("cpu_slots_used")
+        cpu_tot = st.get("cpu_slots_total")
+        if cpu_tot:
+            if not st.get("busy") and cpu_used:
+                state = f"READY (cpu {cpu_used}/{cpu_tot})"
+            elif st.get("busy") and cpu_used:
+                state = f"BUSY (heavy + cpu {cpu_used}/{cpu_tot})"
+        elif st.get("cpu_busy") and not st.get("busy"):
+            state = "READY (cpu-light busy)"
+        if not st.get("pool_enabled", True):
+            state = "POOL OFF"
+        print(f"  {name:<8} [{state}]  device={st['device']} ({st['os']}, path={st.get('path')})")
+        if st.get("error"):
+            print(f"           error: {st['error']}")
+            continue
+        print(f"           GPU: {gpu_str}")
+        print(f"           Sys: {st.get('cpu_count')} threads, {ram_str}, {st.get('disk_free_mib')} MiB disk free")
+        active = st.get("active_jobs") or []
+        queued_n = int(st.get("queued_jobs") or 0)
+        if active or queued_n:
+            summary = ", ".join(f"{j.get('job')}({j.get('kind')}/{j.get('lane')}, pid {j.get('pid')})" for j in active) or "none"
+            q_note = f"  (+{queued_n} queued)" if queued_n else ""
+            print(f"           Jobs: {summary}{q_note}")
+        avail = sorted(k for k, v in (st.get("renderers") or {}).items() if v)
+        missing = sorted(k for k, v in (st.get("renderers") or {}).items() if not v)
+        print(f"           Tools: {', '.join(avail)}")
+        if missing:
+            print(f"           Missing: {', '.join(missing)}")
+    return 0
+
+
+def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in pairs:
+        if "=" not in p:
+            raise SystemExit(f"Invalid --env `{p}` (expected KEY=VALUE)")
+        k, v = p.split("=", 1)
+        out[k] = v
+    return out
+
+
+def cmd_run(args: argparse.Namespace, cfg: dict) -> int:
+    check_target_allowed(cfg, args.target)
+    validate_job_name(args.job)
+    argv = list(args.command)
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        raise SystemExit("Provide a command after `--`")
+
+    target = resolve_target(
+        cfg,
+        requested=args.target,
+        min_free_mib=args.min_free_mib,
+        min_vram_mib=args.min_vram_mib,
+        required_renderer=args.require_renderer,
+        argv=argv,
+        kind=args.kind,
+    )
+    excludes = effective_excludes(args.exclude, args.no_default_excludes)
+    py_deps = [p.strip() for chunk in args.py_deps for p in chunk.split(",") if p.strip()]
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "chosen_target": target,
+                    "argv": argv,
+                    "sync_in": [str(p) for p in args.sync_in],
+                    "files": [str(p) for p in args.file],
+                    "out": str(args.out) if args.out else None,
+                    "job": args.job,
+                    "via": args.via,
+                    "py_env": args.py_env,
+                    "py_deps": py_deps,
+                    "excludes": excludes,
+                    "sync_delete": args.sync_delete,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    env_extra = parse_env_pairs(args.env)
+    wait_sec = args.wait if args.wait is not None else 300
+    if target == "ubuntu":
+        return run_on_ubuntu(
+            cfg,
+            argv=argv,
+            sync_ins=args.sync_in,
+            files=args.file,
+            out_dir=args.out,
+            cwd=args.cwd,
+            env_extra=env_extra,
+            wait_sec=wait_sec,
+            min_free_mib=args.min_free_mib,
+            min_disk_mib=args.min_disk_mib,
+            job_name=args.job,
+            kind=args.kind,
+            shared_dir=args.shared_dir,
+            timeout_sec=args.timeout,
+        )
+    return run_on_room_pc(
+        cfg,
+        argv=argv,
+        sync_ins=args.sync_in,
+        files=args.file,
+        out_dir=args.out,
+        job_name=args.job,
+        via=args.via,
+        cwd=args.cwd,
+        env_extra=env_extra,
+        wait_sec=wait_sec,
+        min_free_mib=args.min_free_mib,
+        min_disk_mib=args.min_disk_mib,
+        keep_remote=args.keep_remote,
+        lock_mode=args.lock,
+        py_env=args.py_env,
+        py_deps=py_deps,
+        excludes=excludes,
+        sync_delete=args.sync_delete,
+        checksum=args.checksum,
+        kind=args.kind,
+        shared_dir=args.shared_dir,
+        seed_from=args.seed_from,
+        gpu_slots=args.gpu_slots,
+        whole_gpu=args.whole_gpu,
+        timeout_sec=args.timeout,
+    )
+
+
+def cmd_submit(args: argparse.Namespace, cfg: dict) -> int:
+    check_target_allowed(cfg, "room-pc")
+    validate_job_name(args.job)
+    argv = list(args.command)
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        raise SystemExit("Provide a command after `--`")
+
+    excludes = effective_excludes(args.exclude, args.no_default_excludes)
+    py_deps = [p.strip() for chunk in args.py_deps for p in chunk.split(",") if p.strip()]
+    wait_sec = args.wait if args.wait is not None else 7200
+    with local_job_lock(args.job, wait_sec):
+        staged = stage_on_room_pc(
+            cfg,
+            argv=argv,
+            sync_ins=args.sync_in,
+            files=args.file,
+            job_name=args.job,
+            via=args.via,
+            cwd=args.cwd,
+            env_extra=parse_env_pairs(args.env),
+            wait_sec=wait_sec,
+            min_free_mib=args.min_free_mib,
+            min_disk_mib=args.min_disk_mib,
+            lock_mode=args.lock,
+            py_env=args.py_env,
+            py_deps=py_deps,
+            excludes=excludes,
+            sync_delete=args.sync_delete,
+            checksum=args.checksum,
+            kind=args.kind,
+            shared_dir=args.shared_dir,
+            seed_from=args.seed_from,
+            gpu_slots=args.gpu_slots,
+            whole_gpu=args.whole_gpu,
+            timeout_sec=args.timeout,
+        )
+        info = worker_json_call(
+            staged["device"],
+            rf'submit "{staged["spec_win"]}" --run-id "{staged["run_id"]}"',
+            timeout=30,
+        )
+    info["remote_job_rel"] = staged["remote_job_rel"]
+    info["upload_s"] = round(staged["sync_in_s"], 2)
+    append_history(
+        {
+            "job": staged["job_id"],
+            "run_id": staged["run_id"],
+            "target": "room-pc",
+            "kind": staged["kind"],
+            "mode": "detached-submit",
+            "upload_s": round(staged["sync_in_s"], 2),
+            "exit_code": 0,
+        }
+    )
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(
+            f"[render-offload] Submitted detached job `{info['job']}`: run_id={info['run_id']} "
+            f"(upload {staged['sync_in_s']:.1f}s)\n"
+            f"  Poll/pull: render-offload wait {info['run_id']} --out <dir>\n"
+            f"  Logs:      render-offload logs {info['run_id']}\n"
+            f"  Cancel:    render-offload cancel {info['run_id']}"
+        )
+    return 0
+
+
+def cmd_jobs(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    local_active = read_local_active_jobs()
+    remote = worker_json_call(device, f"jobs --limit {args.limit}", timeout=20)
+    if args.json:
+        print(json.dumps({"ubuntu": {"active": local_active}, "room-pc": remote}, indent=2))
+        return 0
+    print("=== Active jobs ===")
+    any_active = False
+    for j in local_active:
+        any_active = True
+        print(f"  [ubuntu]  {j.get('run_id')}  job={j.get('job')}  kind={j.get('kind')}  pid={j.get('pid')}")
+    for j in remote.get("active") or []:
+        any_active = True
+        print(f"  [room-pc] {j.get('run_id')}  job={j.get('job')}  kind={j.get('kind')}  lane={j.get('lane')}  pid={j.get('pid')}")
+    if not any_active:
+        print("  (none)")
+    print("\n=== Recent room-pc runs ===")
+    for r in (remote.get("recent") or [])[: args.limit]:
+        dur = ""
+        if r.get("started_ms") and r.get("finished_ms"):
+            dur = f" {(r['finished_ms'] - r['started_ms']) / 1000.0:.1f}s"
+        print(
+            f"  {r.get('run_id'):<30}  {r.get('status'):<9}  exit={r.get('exit_code')}{dur}  ({r.get('kind')}/{r.get('lane')})"
+        )
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    staging_root = cfg["workers"]["room-pc"].get("staging_root", "cl-renders")
+    deadline = time.monotonic() + args.timeout
+    last_status = None
+    while True:
+        st = worker_json_call(device, f'job-status "{args.run_id}"', timeout=20)
+        if st.get("not_found"):
+            raise SystemExit(st.get("error") or f"Unknown run_id: {args.run_id}")
+        status = st.get("status")
+        if status != last_status:
+            print(f"[render-offload] {args.run_id}: {status}", flush=True)
+            last_status = status
+        if status in ("done", "failed", "canceled", "timed_out", "lost"):
+            rc = int(st.get("exit_code") if st.get("exit_code") is not None else 1)
+            if st.get("error") and not args.json:
+                print(f"[render-offload] {args.run_id} error: {st['error']}", file=sys.stderr, flush=True)
+            if args.out is not None:
+                out_dir = args.out.resolve()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                job_name = st.get("job")
+                out_rel = str(st.get("out_rel") or "out").strip("/")
+                remote_out_rel = f"{staging_root}/{job_name}/{out_rel}"
+                print(f"[render-offload] Pulling {device}:~/{remote_out_rel} -> {out_dir}...", flush=True)
+                run_cmd(
+                    [cl_bin(), "sync", device, str(out_dir), remote_out_rel, "--pull", "--via", args.via],
+                    check=(rc == 0),
+                )
+            if args.json:
+                print(json.dumps(st, indent=2))
+            return rc
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"Timed out waiting for {args.run_id} (last status: {status})")
+        time.sleep(args.poll)
+
+
+def cmd_logs(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    cmd = rf'py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" logs "{args.run_id}" --tail {args.tail} && echo __LOGS_OK__'
+    res = run_cmd([cl_bin(), "run", device, cmd], capture=True, check=False, timeout=20)
+    raw = res.stdout.split("__LOGS_OK__")[0]
+    if raw:
+        sys.stdout.write(raw)
+    if res.returncode != 0 and res.stderr:
+        sys.stderr.write(res.stderr)
+    return res.returncode
+
+
+def cmd_cancel(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    local_matches = [j for j in read_local_active_jobs() if args.target in (j.get("run_id"), j.get("job"))]
+    remote_res: dict = {"canceled": []}
+    try:
+        remote_res = worker_json_call(device, f'cancel "{args.target}"', timeout=20)
+    except Exception:
+        pass
+    if remote_res.get("ambiguous"):
+        print(json.dumps(remote_res, indent=2))
+        return 2
+    if len(local_matches) > 1 and not any(j.get("run_id") == args.target for j in local_matches):
+        print(
+            json.dumps(
+                {
+                    "target": args.target,
+                    "ambiguous": True,
+                    "matches": [j.get("run_id") for j in local_matches],
+                    "error": f"Multiple local jobs match `{args.target}`; pass a specific run_id.",
+                },
+                indent=2,
+            )
+        )
+        return 2
+    local_canceled = []
+    for j in local_matches:
+        if j.get("cancel_file"):
+            Path(j["cancel_file"]).write_text("cancel\n", encoding="utf-8")
+            local_canceled.append(j["run_id"])
+    out = {"target": args.target, "ubuntu": local_canceled, "room-pc": remote_res.get("canceled", [])}
+    print(json.dumps(out, indent=2))
+    return 0 if (local_canceled or remote_res.get("canceled")) else 1
+
+
+def cmd_blender(args: argparse.Namespace, cfg: dict) -> int:
+    if args.split or args.static_split:
+        raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
+    check_target_allowed(cfg, args.target)
+    validate_job_name(args.job)
+    extra = list(args.extra)
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+
+    files = list(args.file)
+    sync_ins = list(args.sync_in)
+    excludes = effective_excludes(args.exclude, args.no_default_excludes)
+    blend_rel = None
+    if args.blend:
+        b = Path(args.blend).resolve()
+        if not b.is_file():
+            raise SystemExit(f"Blend file not found: {b}")
+        files.append(b)
+        blend_rel = f"{{in}}/{b.name}"
+
+    script_rel = None
+    if args.script:
+        s = Path(args.script).resolve()
+        if not s.is_file():
+            raise SystemExit(f"Python script not found: {s}")
+        files.append(s)
+        script_rel = f"{{in}}/{s.name}"
+
+    optix_tmp_dir: Path | None = None
+    optix_local_file: Path | None = None
+    if args.optix:
+        optix_tmp_dir = Path(tempfile.mkdtemp(prefix="optix-prelude-"))
+        optix_local_file = optix_tmp_dir / "_render_offload_optix.py"
+        optix_local_file.write_text(OPTIX_PRELUDE + "\n", encoding="utf-8")
+
+    def build_blender_argv(
+        frame: int | None,
+        start: int | None,
+        end: int | None,
+        *,
+        for_local_ubuntu: bool,
+    ) -> list[str]:
+        cmd = ["blender", "-b"]
+        if args.factory_startup:
+            cmd.append("--factory-startup")
+        if blend_rel:
+            cmd.append(blend_rel)
+        cmd.extend(["--python-exit-code", "1"])
+        if args.engine:
+            cmd.extend(["-E", args.engine])
+        # Only pass _render_offload_optix.py on Ubuntu; room-pc's render-worker.py
+        # injects per-job _auto_optix.py automatically (avoids running OptiX setup twice).
+        if for_local_ubuntu and optix_local_file is not None:
+            cmd.extend(["-P", f"{{in}}/{optix_local_file.name}"])
+        if script_rel:
+            cmd.extend(["-P", script_rel])
+        if args.output_pattern:
+            cmd.extend(["-o", f"{{out}}/{args.output_pattern}"])
+        if frame is not None:
+            cmd.extend(["-f", str(frame)])
+        elif start is not None and end is not None:
+            cmd.extend(["-s", str(start), "-e", str(end), "-a"])
+        if extra:
+            cmd.append("--")
+            cmd.extend(extra)
+        return cmd
+
+    local_files = [*files, optix_local_file] if optix_local_file is not None else list(files)
+    env_remote = {} if args.optix else {"RENDER_OFFLOAD_CPU": "1"}
+
+    try:
+        target = resolve_target(
+            cfg,
+            requested=args.target,
+            min_free_mib=args.min_free_mib,
+            min_vram_mib=args.min_vram_mib,
+            required_renderer="blender",
+        )
+        if target == "ubuntu":
+            return run_on_ubuntu(
+                cfg,
+                argv=build_blender_argv(args.frame, args.start, args.end, for_local_ubuntu=True),
+                sync_ins=sync_ins,
+                files=local_files,
+                out_dir=args.out,
+                cwd=None,
+                env_extra={},
+                wait_sec=args.wait,
+                min_free_mib=args.min_free_mib,
+                min_disk_mib=1024,
+                job_name=args.job,
+                kind="render",
+            )
+        return run_on_room_pc(
+            cfg,
+            argv=build_blender_argv(args.frame, args.start, args.end, for_local_ubuntu=False),
+            sync_ins=sync_ins,
+            files=files,
+            out_dir=args.out,
+            job_name=args.job,
+            via=args.via,
+            cwd=None,
+            env_extra=env_remote,
+            wait_sec=args.wait,
+            min_free_mib=args.min_free_mib,
+            min_disk_mib=1024,
+            keep_remote=args.keep_remote,
+            excludes=excludes,
+            kind="render",
+        )
+    finally:
+        if optix_tmp_dir:
+            shutil.rmtree(optix_tmp_dir, ignore_errors=True)
+
+
+def cmd_bob(args: argparse.Namespace, cfg: dict) -> int:
+    check_target_allowed(cfg, args.target)
+    validate_job_name(args.job)
+    pipe = Path(args.pipe).resolve()
+    if not pipe.is_file():
+        raise SystemExit(f"Pipe file not found: {pipe}")
+
+    argv = ["bob", "codex"]
+    if args.solid:
+        argv.append("--solid")
+    if args.glb:
+        argv.extend(["--out", f"{{out}}/{args.glb}"])
+    if args.render:
+        argv.extend(["--render", f"{{out}}/{args.render}"])
+    if args.size:
+        argv.extend(["--size", args.size])
+    if args.spp:
+        argv.extend(["--spp", str(args.spp)])
+    argv.append(f"{{in}}/{pipe.name}")
+
+    target = resolve_target(
+        cfg,
+        requested=args.target,
+        min_free_mib=1024,
+        min_vram_mib=0,
+        required_renderer="bob",
+    )
+    if target == "ubuntu":
+        return run_on_ubuntu(
+            cfg,
+            argv=argv,
+            sync_ins=[],
+            files=[pipe],
+            out_dir=args.out,
+            cwd=None,
+            env_extra={},
+            wait_sec=args.wait,
+            min_free_mib=1024,
+            min_disk_mib=512,
+            job_name=args.job,
+            kind="render",
+        )
+    return run_on_room_pc(
+        cfg,
+        argv=argv,
+        sync_ins=[],
+        files=[pipe],
+        out_dir=args.out,
+        job_name=args.job,
+        via=args.via,
+        cwd=None,
+        env_extra={},
+        wait_sec=args.wait,
+        min_free_mib=1024,
+        min_disk_mib=512,
+        keep_remote=args.keep_remote,
+        lock_mode="cpu",
+        kind="render",
+    )
+
+
+def cmd_rubicon(args: argparse.Namespace, cfg: dict) -> int:
+    check_target_allowed(cfg, args.target)
+    validate_job_name(args.job)
+    model = Path(args.model).resolve()
+    if not model.is_file():
+        raise SystemExit(f"Model file not found: {model}")
+
+    target = resolve_target(
+        cfg,
+        requested=args.target,
+        min_free_mib=1024,
+        min_vram_mib=0,
+        required_renderer="node",
+    )
+    if target == "room-pc":
+        ensure_remote_rubicon(cfg["workers"]["room-pc"]["device"], args.via, force=args.refresh_rubicon)
+
+    runner_dir = Path(tempfile.mkdtemp(prefix="rubicon-runner-"))
+    try:
+        runner_js = runner_dir / "_rubicon_run.mjs"
+        opts: dict = {
+            "mode": "turntable" if args.turntable else "views",
+            "modelName": model.name,
+            "views": args.views.split(",") if args.views else ["iso", "front", "back", "left", "right"],
+            "contactSheet": bool(args.contact_sheet),
+            "width": args.width,
+            "height": args.height,
+            "size": args.size,
+            "frames": args.frames,
+        }
+        runner_js.write_text(
+            "import path from 'node:path';\n"
+            "import { pathToFileURL } from 'node:url';\n"
+            f"const cfg = {json.dumps(opts)};\n"
+            "const rubiconRoot = process.env.RENDER_RUBICON;\n"
+            "const inDir = process.env.RENDER_IN;\n"
+            "const outDir = process.env.RENDER_OUT;\n"
+            "const mod = await import(pathToFileURL(path.join(rubiconRoot, 'src', 'model-render.ts')).href);\n"
+            "const modelPath = path.join(inDir, cfg.modelName);\n"
+            "if (cfg.mode === 'turntable') {\n"
+            "  const res = await mod.renderModelTurntable({\n"
+            "    file: modelPath,\n"
+            "    outputPath: path.join(outDir, 'turntable.mp4'),\n"
+            "    size: cfg.size,\n"
+            "    frames: cfg.frames,\n"
+            "  });\n"
+            "  console.log(JSON.stringify(res, null, 2));\n"
+            "} else {\n"
+            "  const res = await mod.renderModelFile({\n"
+            "    file: modelPath,\n"
+            "    outputDir: outDir,\n"
+            "    views: cfg.views,\n"
+            "    contactSheet: cfg.contactSheet,\n"
+            "    width: cfg.width,\n"
+            "    height: cfg.height,\n"
+            "  });\n"
+            "  console.log(JSON.stringify({ file: res.file, images: res.images.map(i => i.path), sheet: res.sheet?.path }, null, 2));\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        files = [model, runner_js]
+        argv = ["node", "{in}/_rubicon_run.mjs"]
+        if target == "ubuntu":
+            return run_on_ubuntu(
+                cfg,
+                argv=argv,
+                sync_ins=[],
+                files=files,
+                out_dir=args.out,
+                cwd=None,
+                env_extra={},
+                wait_sec=args.wait,
+                min_free_mib=1024,
+                min_disk_mib=512,
+                job_name=args.job,
+                kind="render",
+            )
+        return run_on_room_pc(
+            cfg,
+            argv=argv,
+            sync_ins=[],
+            files=files,
+            out_dir=args.out,
+            job_name=args.job,
+            via=args.via,
+            cwd=None,
+            env_extra={},
+            wait_sec=args.wait,
+            min_free_mib=1024,
+            min_disk_mib=512,
+            keep_remote=args.keep_remote,
+            kind="render",
+        )
+    finally:
+        shutil.rmtree(runner_dir, ignore_errors=True)
+
+
+def cmd_encode(args: argparse.Namespace, cfg: dict) -> int:
+    """Hardware-accelerated FFmpeg NVENC video encode on room-pc (or ubuntu)."""
+    check_target_allowed(cfg, args.target)
+    validate_job_name(args.job)
+    src = Path(args.source).resolve()
+    if not src.exists():
+        raise SystemExit(f"Source path not found: {src}")
+
+    codec_map = {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}
+    encoder = codec_map[args.codec] if args.nvenc else {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}[args.codec]
+
+    sync_ins: list[Path] = []
+    files: list[Path] = []
+    argv = ["ffmpeg", "-y"]
+    if src.is_dir():
+        sync_ins.append(src)
+        if args.framerate:
+            argv.extend(["-framerate", str(args.framerate)])
+        argv.extend(["-i", f"{{in}}/{args.pattern}"])
+        out_name = args.output_name or f"{src.name}.mp4"
+    else:
+        files.append(src)
+        argv.extend(["-i", f"{{in}}/{src.name}"])
+        out_name = args.output_name or f"{src.stem}.{args.codec}.mp4"
+
+    argv.extend(["-c:v", encoder])
+    if args.nvenc:
+        argv.extend(["-preset", args.preset, "-cq", str(args.cq), "-pix_fmt", "yuv420p"])
+    else:
+        argv.extend(["-crf", str(args.cq), "-pix_fmt", "yuv420p"])
+    if args.audio_copy and not src.is_dir():
+        argv.extend(["-c:a", "copy"])
+    argv.append(f"{{out}}/{out_name}")
+
+    target = resolve_target(
+        cfg,
+        requested=args.target,
+        min_free_mib=1024,
+        min_vram_mib=0,
+        required_renderer="ffmpeg",
+    )
+    if target == "ubuntu":
+        return run_on_ubuntu(
+            cfg,
+            argv=argv,
+            sync_ins=sync_ins,
+            files=files,
+            out_dir=args.out,
+            cwd=None,
+            env_extra={},
+            wait_sec=args.wait,
+            min_free_mib=1024,
+            min_disk_mib=512,
+            job_name=args.job,
+            kind="encode",
+        )
+    return run_on_room_pc(
+        cfg,
+        argv=argv,
+        sync_ins=sync_ins,
+        files=files,
+        out_dir=args.out,
+        job_name=args.job,
+        via=args.via,
+        cwd=None,
+        env_extra={},
+        wait_sec=args.wait,
+        min_free_mib=1024,
+        min_disk_mib=512,
+        keep_remote=args.keep_remote,
+        lock_mode="cpu",
+        kind="encode",
+    )
+
+
+def cmd_build(args: argparse.Namespace, cfg: dict) -> int:
+    """Offload Cargo, Node, C++, or custom project builds/tests to room-pc."""
+    check_target_allowed(cfg, args.target)
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        raise SystemExit(f"Project directory not found: {project}")
+
+    job_name = validate_job_name(args.job or f"build-{re.sub(r'[^A-Za-z0-9._-]+', '-', project.name).strip('-') or 'proj'}")
+    custom_cmd = list(args.command)
+    if custom_cmd[:1] == ["--"]:
+        custom_cmd = custom_cmd[1:]
+
+    if custom_cmd:
+        argv = custom_cmd
+    elif args.kind == "cargo":
+        argv = ["cargo", "test"]
+    elif args.kind == "node":
+        argv = ["npm", "test"]
+    else:
+        raise SystemExit("Provide a command after `--` for --kind custom/cpp")
+
+    excludes = effective_excludes(args.exclude, args.no_default_excludes)
+    if args.linux_container:
+        # Wrap command in a Linux Docker container on room-pc (when Docker Desktop is running).
+        inner = " ".join(
+            "'" + a.replace("'", "'\\''") + "'" for a in argv
+        )
+        argv = [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            "{in}:/work",
+            "-v",
+            "{out}:/out",
+            "-w",
+            "/work",
+            args.image,
+            "sh",
+            "-lc",
+            inner,
+        ]
+
+    target = resolve_target(
+        cfg,
+        requested=args.target,
+        min_free_mib=args.min_free_mib,
+        min_vram_mib=0,
+    )
+    if target == "ubuntu":
+        return run_on_ubuntu(
+            cfg,
+            argv=argv,
+            sync_ins=[project],
+            files=[],
+            out_dir=args.out,
+            cwd="{in}",
+            env_extra=parse_env_pairs(args.env),
+            wait_sec=args.wait,
+            min_free_mib=args.min_free_mib,
+            min_disk_mib=2048,
+            job_name=job_name,
+            kind="build",
+        )
+    return run_on_room_pc(
+        cfg,
+        argv=argv,
+        sync_ins=[project],
+        files=[],
+        out_dir=args.out,
+        job_name=job_name,
+        via=args.via,
+        cwd="{in}",
+        env_extra=parse_env_pairs(args.env),
+        wait_sec=args.wait,
+        min_free_mib=args.min_free_mib,
+        min_disk_mib=2048,
+        keep_remote=True,
+        lock_mode=args.lock,
+        excludes=excludes,
+        sync_delete=args.sync_delete,
+        kind="build",
+    )
+
+
+def _local_mem_available_mib() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 999999
+
+
+def cmd_map(args: argparse.Namespace, cfg: dict) -> int:
+    """Dynamic work-stealing parallel map across room-pc (multi-slot) and ubuntu."""
+    validate_job_name(args.job)
+    argv_tmpl = list(args.command)
+    if argv_tmpl[:1] == ["--"]:
+        argv_tmpl = argv_tmpl[1:]
+    if not argv_tmpl:
+        raise SystemExit("Provide a command template after `--` using {item} / {items_csv} / {items_space} / {chunk}")
+    if is_blender_job(argv_tmpl, kind=args.kind, files=args.file):
+        raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
+
+    items: list[str] = []
+    for raw in args.items:
+        for part in raw.split(","):
+            part = part.strip()
+            if part:
+                items.append(part)
+    if args.items_file:
+        text = sys.stdin.read() if args.items_file == "-" else Path(args.items_file).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                items.append(s)
+    if not items:
+        raise SystemExit("Provide at least one item via --items or --items-file")
+
+    chunk_size = max(1, int(args.chunk_size))
+    chunks = [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
+    excludes = effective_excludes(args.exclude, args.no_default_excludes)
+    py_deps = [p.strip() for chunk in args.py_deps for p in chunk.split(",") if p.strip()]
+    env_extra = parse_env_pairs(args.env)
+
+    statuses = gather_status(cfg)
+    room_ready = room_available(statuses["room-pc"])
+    if not room_ready and not args.split:
+        raise SystemExit("room-pc is unavailable; pass --split to allow Ubuntu execution.")
+
+    is_cpu = args.lock == "cpu"
+    room_workers = 0
+    if room_ready:
+        if is_cpu:
+            room_workers = min(len(chunks), max(1, int(args.room_workers or 2)))
+        else:
+            room_workers = min(len(chunks), max(1, min(2, int(args.gpu_slots))))
+    use_ubuntu = statuses["ubuntu"]["pool_enabled"] and bool(args.split) and (len(chunks) > 1 or not room_ready)
+    if use_ubuntu and _local_mem_available_mib() < args.ubuntu_min_free_mib:
+        print(
+            f"[render-offload] Skipping Ubuntu worker (free RAM {_local_mem_available_mib()} MiB < {args.ubuntu_min_free_mib} MiB)",
+            file=sys.stderr,
+            flush=True,
+        )
+        use_ubuntu = False
+    if room_workers == 0 and not use_ubuntu:
+        raise SystemExit("No eligible workers available for map.")
+
+    stable_job = args.job or f"map-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    ephemeral_job = args.job is None
+    wait_sec = args.wait if args.wait is not None else 3600
+    t_wall0 = time.monotonic()
+
+    # Stage inputs ONCE onto room-pc before starting concurrent chunk workers!
+    if room_workers > 0:
+        with local_job_lock(stable_job, wait_sec):
+            stage_on_room_pc(
+                cfg,
+                argv=["echo", "staged"],
+                sync_ins=args.sync_in,
+                files=args.file,
+                job_name=stable_job,
+                via=args.via,
+                cwd=args.cwd,
+                env_extra={},
+                wait_sec=wait_sec,
+                min_free_mib=args.min_free_mib,
+                min_disk_mib=args.min_disk_mib,
+                lock_mode="none",
+                excludes=excludes,
+                sync_delete=args.sync_delete,
+                checksum=args.checksum,
+                shared_dir=args.shared_dir,
+                seed_from=args.seed_from,
+                skip_job_lock=True,
+            )
+
+    print(
+        f"[render-offload] Mapping {len(items)} item(s) in {len(chunks)} chunk(s) "
+        f"[room-pc x{room_workers}" + (" + ubuntu x1" if use_ubuntu else "") + f", lock={args.lock}, job={stable_job}]",
+        flush=True,
+    )
+
+    q: queue.Queue[tuple[int, list[str]]] = queue.Queue()
+    for idx, ch in enumerate(chunks):
+        q.put((idx, ch))
+
+    counts = {"room-pc": 0, "ubuntu": 0}
+    errors: list[tuple[str, int, list[str], int]] = []
+    lock = threading.Lock()
+    pull_lock = threading.Lock()
+
+    def expand_chunk(tmpl: list[str], idx: int, ch: list[str]) -> list[str]:
+        rep = {
+            "{item}": ch[0] if len(ch) == 1 else ",".join(ch),
+            "{items_csv}": ",".join(ch),
+            "{items_space}": " ".join(ch),
+            "{chunk}": str(idx),
+        }
+        out = []
+        for tok in tmpl:
+            for k, v in rep.items():
+                tok = tok.replace(k, v)
+            out.append(tok)
+        return out
+
+    def worker(node: str, slot_idx: int) -> None:
+        while True:
+            if node == "ubuntu":
+                avail = _local_mem_available_mib()
+                if avail < args.ubuntu_min_free_mib:
+                    print(
+                        f"[render-offload] Ubuntu worker pausing (RAM {avail} MiB < {args.ubuntu_min_free_mib} MiB); room-pc finishing remaining chunks.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return
+            try:
+                idx, ch = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                cmd = expand_chunk(argv_tmpl, idx, ch)
+                if node == "room-pc":
+                    rc = run_on_room_pc(
+                        cfg,
+                        argv=cmd,
+                        sync_ins=[],
+                        files=[],
+                        out_dir=args.out,
+                        job_name=stable_job,
+                        via=args.via,
+                        cwd=args.cwd,
+                        env_extra=env_extra,
+                        wait_sec=wait_sec,
+                        min_free_mib=args.min_free_mib,
+                        min_disk_mib=args.min_disk_mib,
+                        keep_remote=True,
+                        lock_mode=args.lock,
+                        py_env=args.py_env,
+                        py_deps=py_deps,
+                        excludes=excludes,
+                        kind=args.kind,
+                        shared_dir=None,
+                        gpu_slots=args.gpu_slots,
+                        whole_gpu=args.whole_gpu,
+                        timeout_sec=args.timeout,
+                        out_subdir=f"out_chunks/c{idx}-{uuid.uuid4().hex[:4]}",
+                        skip_job_lock=True,
+                        skip_inputs=True,
+                        pull_lock=pull_lock,
+                    )
+                else:
+                    rc = run_on_ubuntu(
+                        cfg,
+                        argv=cmd,
+                        sync_ins=args.sync_in,
+                        files=args.file,
+                        out_dir=args.out,
+                        cwd=args.cwd,
+                        env_extra=env_extra,
+                        wait_sec=wait_sec,
+                        min_free_mib=args.ubuntu_min_free_mib,
+                        min_disk_mib=args.min_disk_mib,
+                        job_name=f"{stable_job}-ubu-c{idx}",
+                        kind=args.kind,
+                        shared_dir=args.shared_dir,
+                        timeout_sec=args.timeout,
+                    )
+                with lock:
+                    if rc == 0:
+                        counts[node] += 1
+                    else:
+                        errors.append((node, idx, ch, rc))
+            finally:
+                q.task_done()
+
+    total_threads = room_workers + (1 if use_ubuntu else 0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=total_threads) as pool:
+        futs = [pool.submit(worker, "room-pc", i) for i in range(room_workers)]
+        if use_ubuntu:
+            futs.append(pool.submit(worker, "ubuntu", 0))
+        for f in futs:
+            f.result()
+
+    if ephemeral_job and room_workers > 0 and not args.keep_remote:
+        w = cfg["workers"]["room-pc"]
+        rwin = rf"%USERPROFILE%\{w.get('staging_root', 'cl-renders')}\{stable_job}"
+        run_cmd([cl_bin(), "run", "--via", args.via, w["device"], rf'rmdir /s /q "{rwin}" 2>nul & echo OK'], capture=True, check=False)
+
+    wall = time.monotonic() - t_wall0
+    print(
+        f"[render-offload] Map finished in {wall:.1f}s: room-pc={counts['room-pc']}, ubuntu={counts['ubuntu']}, errors={len(errors)}",
+        flush=True,
+    )
+    if errors:
+        for node, idx, ch, rc in errors:
+            print(f"  FAIL chunk {idx} ({','.join(ch)}) on {node}: exit={rc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_batch(args: argparse.Namespace, cfg: dict) -> int:
+    raw = sys.stdin.read() if str(args.jobs) == "-" else Path(args.jobs).read_text(encoding="utf-8")
+    jobs = json.loads(raw)
+    if not isinstance(jobs, list) or not jobs:
+        raise SystemExit("Batch input must be a non-empty JSON list of job objects")
+    for job in jobs:
+        if isinstance(job, dict) and is_blender_job(
+            job.get("argv") or [],
+            kind=job.get("kind"),
+            files=job.get("files") or [],
+        ):
+            raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
+
+    statuses = gather_status(cfg)
+    room_ready = room_available(statuses["room-pc"])
+    available = (["room-pc"] if room_ready else []) + (["ubuntu"] if statuses["ubuntu"]["pool_enabled"] else [])
+    if not available:
+        raise SystemExit("No eligible pool worker")
+    print(f"[render-offload] Batch of {len(jobs)} job(s) across: {', '.join(available)}", flush=True)
+
+    # Separate per-node queues + shared auto queue: zero busy-wait spinning!
+    q_room: queue.Queue[tuple[int, dict]] = queue.Queue()
+    q_room_cpu: queue.Queue[tuple[int, dict]] = queue.Queue()
+    q_ubu: queue.Queue[tuple[int, dict]] = queue.Queue()
+    q_auto: queue.Queue[tuple[int, dict]] = queue.Queue()
+    results: list[tuple[int, str, int]] = []
+    res_lock = threading.Lock()
+
+    room_vram = (statuses["room-pc"].get("gpu") or {}).get("vram_total_mib", 0)
+    for idx, job in enumerate(jobs):
+        forced = job.get("target")
+        if forced:
+            check_target_allowed(cfg, forced)
+        min_vram = int(job.get("min_vram_mib", 0))
+        lock_mode = str(job.get("lock") or job.get("lock_mode") or "auto").lower()
+        if forced == "ubuntu" or (min_vram > 0 and min_vram > room_vram):
+            if "ubuntu" in available:
+                q_ubu.put((idx, job))
+            else:
+                results.append((idx, "ubuntu", 1))
+        elif forced == "room-pc":
+            if not room_ready:
+                results.append((idx, "room-pc", 1))
+            elif lock_mode == "cpu":
+                q_room_cpu.put((idx, job))
+            else:
+                q_room.put((idx, job))
+        elif room_ready and lock_mode == "cpu":
+            q_room_cpu.put((idx, job))
+        else:
+            q_auto.put((idx, job))
+
+    def execute_one(node_name: str, idx: int, job: dict) -> None:
+        argv = [str(a) for a in job["argv"]]
+        sync_ins = [Path(p) for p in job.get("sync_in", [])]
+        files = [Path(p) for p in job.get("files", [])]
+        out_dir = Path(job["out"]) if job.get("out") else None
+        env_extra = {str(k): str(v) for k, v in (job.get("env") or {}).items()}
+        if node_name == "ubuntu":
+            rc = run_on_ubuntu(
+                cfg,
+                argv=argv,
+                sync_ins=sync_ins,
+                files=files,
+                out_dir=out_dir,
+                cwd=job.get("cwd"),
+                env_extra=env_extra,
+                wait_sec=int(job.get("wait", 300)),
+                min_free_mib=int(job.get("min_free_mib", 1024)),
+                min_disk_mib=int(job.get("min_disk_mib", 1024)),
+                job_name=job.get("job"),
+            )
+        else:
+            rc = run_on_room_pc(
+                cfg,
+                argv=argv,
+                sync_ins=sync_ins,
+                files=files,
+                out_dir=out_dir,
+                job_name=job.get("job"),
+                via=job.get("via", args.via),
+                cwd=job.get("cwd"),
+                env_extra=env_extra,
+                wait_sec=int(job.get("wait", 300)),
+                min_free_mib=int(job.get("min_free_mib", 1024)),
+                min_disk_mib=int(job.get("min_disk_mib", 1024)),
+                keep_remote=bool(job.get("keep_remote", False)),
+                lock_mode=str(job.get("lock") or job.get("lock_mode") or "auto"),
+                py_env=job.get("py_env"),
+                py_deps=job.get("py_deps"),
+                excludes=effective_excludes(job.get("exclude") or [], bool(job.get("no_default_excludes"))),
+                sync_delete=bool(job.get("sync_delete", False)),
+            )
+        with res_lock:
+            results.append((idx, node_name, rc))
+
+    def drain(node_name: str, primary: queue.Queue, fallback: queue.Queue | None = None) -> None:
+        while True:
+            item = None
+            try:
+                item = primary.get_nowait()
+            except queue.Empty:
+                if fallback is not None:
+                    try:
+                        item = fallback.get_nowait()
+                    except queue.Empty:
+                        return
+                else:
+                    return
+            idx, job = item
+            execute_one(node_name, idx, job)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(drain, "ubuntu", q_ubu, q_auto)] if "ubuntu" in available else []
+        if room_ready:
+            futs.append(pool.submit(drain, "room-pc", q_room, q_auto))
+            if not q_room_cpu.empty():
+                futs.append(pool.submit(drain, "room-pc", q_room_cpu, None))
+        for f in futs:
+            f.result()
+
+    results.sort()
+    failed = [r for r in results if r[2] != 0]
+    for idx, node, rc in results:
+        print(f"  job[{idx}] -> {node}: exit={rc}")
+    return 1 if failed else 0
+
+
+def remote_live_jobs(device: str) -> list[str]:
+    """Run ids that are running or queued on the worker right now."""
+    data = worker_json_call(device, "jobs --limit 100", timeout=30)
+    live = [str(j.get("run_id")) for j in data.get("active", [])]
+    live += [
+        str(j.get("run_id"))
+        for j in data.get("recent", [])
+        if j.get("status") in ("queued", "waiting", "running") and str(j.get("run_id")) not in live
+    ]
+    return live
+
+
+def cmd_deploy_worker(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    worker_win = r"%USERPROFILE%\.local\bin\render-worker.py"
+    if not args.force:
+        # Jobs already running keep the worker they started with, but a queue that
+        # mixes two worker versions is hard to reason about: wait for a quiet moment.
+        live = remote_live_jobs(device)
+        if live:
+            raise SystemExit(
+                f"{device} has live jobs ({', '.join(live)}); deploy when it is idle, or pass --force."
+            )
+    if args.rollback:
+        res = run_cmd(
+            [cl_bin(), "run", "--via", args.via, device, rf'copy /Y "{worker_win}.bak" "{worker_win}" && echo __ROLLBACK_OK__'],
+            capture=True,
+            check=False,
+        )
+        if "__ROLLBACK_OK__" not in (res.stdout or ""):
+            raise SystemExit(f"No backup worker to restore on {device}: {(res.stdout or res.stderr or '').strip()[:200]}")
+        print(f"Restored {device}:~/.local/bin/render-worker.py from render-worker.py.bak")
+        return 0
+    run_cmd(
+        [cl_bin(), "run", "--via", args.via, device, rf'if exist "{worker_win}" copy /Y "{worker_win}" "{worker_win}.bak"'],
+        capture=True,
+        check=False,
+    )
+    ensure_remote_worker(device, args.via)
+    print(f"Deployed {WORKER_SCRIPT_LOCAL} -> {device}:~/.local/bin/render-worker.py (previous copy kept as render-worker.py.bak)")
+    if args.with_rubicon:
+        ensure_remote_rubicon(device, args.via, force=True)
+        print(f"Synced Rubicon standalone renderer -> {device}:~/cl-renders/rubicon-runtime")
+    return 0
+
+
+def cmd_setup_py_sci(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    pkg_arg = (" --packages " + " ".join(args.packages)) if args.packages else ""
+    info = worker_json_call(device, f"setup-py-sci{pkg_arg}", timeout=300)
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace, cfg: dict) -> int:
+    device = cfg["workers"]["room-pc"]["device"]
+    flags = [f"--older-than-hours {args.older_than}"]
+    if args.max_gb is not None:
+        flags.append(f"--max-gb {args.max_gb}")
+    if args.dry_run:
+        flags.append("--dry-run")
+    if args.force:
+        flags.append("--force")
+    data = worker_json_call(device, "prune " + " ".join(flags), timeout=45)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if data.get("skipped"):
+        print(f"[render-offload] Prune skipped: {data.get('reason')}")
+        return 0
+    if not data.get("dry_run") and data.get("removed"):
+        staging_root = cfg["workers"]["room-pc"].get("staging_root", "cl-renders")
+        discard_remote_jobs_cache([f"{device}:{staging_root}/{r['job']}" for r in data["removed"]])
+    prefix = "[DRY RUN] " if data.get("dry_run") else ""
+    removed = data.get("removed", [])
+    kept = data.get("kept", [])
+    cap_note = f", max {data['max_gb']} GB" if data.get("max_gb") else ""
+    print(
+        f"{prefix}room-pc:~/cl-renders prune (>{data.get('older_than_hours')}h{cap_note}): "
+        f"{len(removed)} removed ({data.get('reclaimed_mb', 0)} MB), {len(kept)} kept"
+    )
+    for r in removed:
+        why = f", {r['reason']}" if r.get("reason") else ""
+        print(f"  - remove {r['job']} ({r['size_mb']} MB, age {r['age_hours']}h{why})")
+    for k in kept:
+        detail = k.get("reason") or f"{k['size_mb']} MB, age {k['age_hours']}h"
+        print(f"  - keep   {k['job']} ({detail})")
+    return 0
+
+
+def cmd_history(args: argparse.Namespace, _cfg: dict) -> int:
+    if not HISTORY_LOG.is_file():
+        print("[]" if args.json else "No offload history recorded yet.")
+        return 0
+    entries = []
+    for line in HISTORY_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            entries.append(json.loads(line))
+        except Exception:
+            continue
+    recent = entries[-args.limit :] if args.limit > 0 else entries
+    if args.json:
+        print(json.dumps(recent, indent=2))
+        return 0
+    for e in recent:
+        w = e.get("lock_wait_s")
+        w_str = f"  wait={w:>5}s" if w else ""
+        print(
+            f"  {e.get('ts',''):<20}  {e.get('target',''):<7}  {e.get('kind',''):<7}  "
+            f"exit={str(e.get('exit_code')):<3}  total={str(e.get('total_s','-')):>6}s{w_str}  {e.get('job','')}"
+        )
+    return 0
+
+
+def cmd_should_offload(args: argparse.Namespace, cfg: dict) -> int:
+    statuses = gather_status(cfg)
+    ubu = statuses["ubuntu"]
+    room = statuses["room-pc"]
+    room_ready = room_available(room)
+    ubu_ram = ubu.get("ram_free_mib") or 0
+    room_ram = room.get("ram_free_mib") or 0
+    ubu_busy = bool(ubu.get("busy"))
+    room_busy = bool(room.get("busy"))
+
+    target = "ubuntu"
+    reason = "Ubuntu is idle with ample RAM for light local work."
+
+    if not ubu["pool_enabled"]:
+        if not room_ready:
+            raise SystemExit("No eligible pool worker")
+        target = "room-pc"
+        reason = "Ubuntu is out of the compute pool."
+    elif not room_ready:
+        target = "ubuntu"
+        reason = "room-pc is offline or not hosting."
+    elif args.min_vram_mib > 8151:
+        target = "ubuntu"
+        reason = f"Job needs {args.min_vram_mib} MiB VRAM (> 8151 MiB on room-pc RTX 5060 Ti); use Ubuntu RTX 3060 12 GB."
+    elif ubu_ram < max(6144, args.need_ram_mib + 2048) and room_ram >= max(4096, args.need_ram_mib + 1024):
+        target = "room-pc"
+        reason = f"Ubuntu RAM is tight ({ubu_ram} MiB free, no swap) vs room-pc ({room_ram} MiB free); offload to avoid OOM."
+    elif ubu_busy and not room_busy:
+        target = "room-pc"
+        reason = "Ubuntu heavy.lock is held while room-pc is idle."
+    elif args.kind in ("cycles", "bake", "encode"):
+        target = "room-pc"
+        reason = "Cycles/bake/NVENC runs ~2.6-5x faster on room-pc RTX 5060 Ti."
+    elif args.kind in ("sweep", "build") and args.need_ram_mib >= 2048 and not room_busy:
+        target = "room-pc"
+        reason = f"RAM-heavy {args.kind} ({args.need_ram_mib} MiB) fits cleanly in room-pc's {room_ram} MiB free RAM."
+    elif args.kind == "workbench" and not ubu_busy and ubu_ram >= 6144:
+        target = "ubuntu"
+        reason = "Short Workbench preview is faster locally when Ubuntu is idle."
+
+    result = {
+        "target": target,
+        "reason": reason,
+        "ubuntu": {"busy": ubu_busy, "ram_free_mib": ubu_ram},
+        "room-pc": {"ready": room_ready, "busy": room_busy, "ram_free_mib": room_ram},
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"{target}: {reason}")
+    return 0
+
+
+def add_common_sync_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    p.add_argument("--sync-in", type=Path, action="append", default=[], help="Local directory to sync into {in}")
+    p.add_argument("--file", type=Path, action="append", default=[], help="Local file to copy into {in}")
+    p.add_argument("--exclude", action="append", default=[], help="Additional cl sync --exclude pattern (repeatable)")
+    p.add_argument("--no-default-excludes", action="store_true", help="Disable default excludes (.git, __pycache__, node_modules, target, .venv)")
+    p.add_argument("--sync-delete", action="store_true", help="Pass --delete on --sync-in so deleted local files are removed remotely")
+    p.add_argument("--checksum", action="store_true", help="Hash-verify synced inputs with SHA-256 so same-size/same-mtime edits are never missed")
+    p.add_argument("--job", default=None, help="Stable job name [A-Za-z0-9._-] on room-pc for fast incremental re-syncs")
+    p.add_argument("--kind", default=None, help="Workload kind tag (compute, build, test, media, render, encode, bake, unreal)")
+    p.add_argument("--seed-from", default=None, help="When creating a new --job, copy existing room-pc:~/cl-renders/<SEED>/in first so cl sync only uploads deltas")
+    p.add_argument("--shared-dir", default=None, help="Shared read-only local dir synced once to room-pc:~/cl-renders/_shared/<name> (available as {shared} / $RENDER_SHARED; syntax: PATH or PATH:NAME)")
+    p.add_argument("--cwd", default=None, help="Working directory (supports {in}, {out}, {work}, {shared})")
+    p.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE environment variable")
+    p.add_argument("--py-env", default=None, choices=["sci"], help="Use pre-warmed Python venv on room-pc (sci = numpy/scipy/trimesh/python-fcl/pillow)")
+    p.add_argument("--py-deps", action="append", default=[], help="Run via `uv run --with` on room-pc (comma-separated or repeatable)")
+    p.add_argument("--min-free-mib", type=int, default=1024)
+    p.add_argument("--min-disk-mib", type=int, default=1024)
+    p.add_argument("--wait", type=int, default=None, help="Seconds to wait on lock (default: 300 for run, 7200 for submit)")
+    p.add_argument("--timeout", type=int, default=None, help="Max execution time in seconds before terminating the process tree")
+    p.add_argument("--lock", default="auto", choices=["auto", "gpu", "cpu", "none"], help="Lock lane on room-pc")
+    p.add_argument("--gpu-slots", type=int, default=1, choices=[1, 2], help="A worker runs a second heavy job beside the first whenever both fit. 2 also allows that on a card whose memory cannot be measured, and sends 2 chunks of a GPU map at once (default: 1)")
+    p.add_argument("--whole-gpu", action="store_true", help="Reserve the entire GPU exclusively (blocks other GPU jobs while running)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="render-offload",
+        description="Offload renders, compute sweeps, encodes, and builds between ubuntu (RTX 3060) and room-pc (RTX 5060 Ti).",
+    )
+    sub = p.add_subparsers(dest="sub", required=True)
+
+    st = sub.add_parser("status", help="Inspect GPU, RAM, disk, locks, active jobs, and toolchains.")
+    st.add_argument("--json", action="store_true")
+
+    dp = sub.add_parser("deploy-worker", help="Deploy/update render-worker.py (and optional Rubicon runtime) on room-pc.")
+    dp.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    dp.add_argument("--with-rubicon", action="store_true")
+    dp.add_argument("--force", action="store_true", help="Deploy even while jobs are running or queued")
+    dp.add_argument("--rollback", action="store_true", help="Put back the worker that the last deploy replaced")
+
+    sp = sub.add_parser("setup-py-sci", help="Create or update the pre-warmed scientific Python venv on room-pc.")
+    sp.add_argument("packages", nargs="*", help="Optional override/extra pip packages")
+
+    r = sub.add_parser("run", help="Run any renderer, compute script, or command synchronously.")
+    r.add_argument("--target", default="auto", help="auto (default), room-pc, or ubuntu")
+    r.add_argument("--out", type=Path, default=None, help="Local directory to pull {out} back into")
+    r.add_argument("--require-renderer", default=None)
+    r.add_argument("--min-vram-mib", type=int, default=0)
+    r.add_argument("--keep-remote", action="store_true")
+    r.add_argument("--dry-run", action="store_true")
+    add_common_sync_args(r)
+
+    sm = sub.add_parser("submit", help="Submit a detached async job to room-pc (survives SSH drops & timeouts).")
+    sm.add_argument("--json", action="store_true")
+    add_common_sync_args(sm)
+
+    jb = sub.add_parser("jobs", help="List active and recent offload jobs.")
+    jb.add_argument("--limit", type=int, default=20)
+    jb.add_argument("--json", action="store_true")
+
+    wt = sub.add_parser("wait", help="Wait for a detached room-pc run_id to finish and optionally pull outputs.")
+    wt.add_argument("run_id")
+    wt.add_argument("--out", type=Path, default=None)
+    wt.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    wt.add_argument("--poll", type=float, default=3.0)
+    wt.add_argument("--timeout", type=int, default=3600)
+    wt.add_argument("--json", action="store_true")
+
+    co = sub.add_parser("collect", help="Collect outputs from a completed or still-running room-pc run_id (alias for wait --out).")
+    co.add_argument("run_id")
+    co.add_argument("--out", type=Path, required=True, help="Local directory to pull outputs into")
+    co.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    co.add_argument("--poll", type=float, default=3.0)
+    co.add_argument("--timeout", type=int, default=3600)
+    co.add_argument("--json", action="store_true")
+
+    lg = sub.add_parser("logs", help="View live or completed logs for a detached room-pc run_id.")
+    lg.add_argument("run_id")
+    lg.add_argument("--tail", type=int, default=80)
+
+    cn = sub.add_parser("cancel", help="Cancel a running or queued job by run_id or --job name.")
+    cn.add_argument("target")
+
+    b = sub.add_parser("blender", help="Run a single Blender 5.0.1 render on room-pc or ubuntu.")
+    b.add_argument("--script", "-P", default=None)
+    b.add_argument("--target", default="auto")
+    b.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    b.add_argument("--sync-in", type=Path, action="append", default=[])
+    b.add_argument("--file", type=Path, action="append", default=[])
+    b.add_argument("--exclude", action="append", default=[])
+    b.add_argument("--no-default-excludes", action="store_true")
+    b.add_argument("--out", type=Path, required=True)
+    b.add_argument("--output-pattern", "-o", default="frame_####")
+    b.add_argument("--engine", "-E", default=None)
+    b.add_argument("--optix", action=argparse.BooleanOptionalAction, default=True)
+    b.add_argument("--factory-startup", action="store_true")
+    b.add_argument("--frame", "-f", type=int, default=None)
+    b.add_argument("--start", "-s", type=int, default=None)
+    b.add_argument("--end", "-e", type=int, default=None)
+    b.add_argument("--split", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--static-split", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--chunk-size", type=int, default=None, help=argparse.SUPPRESS)
+    b.add_argument("--room-share", type=float, default=0.73, help=argparse.SUPPRESS)
+    b.add_argument("--job", default=None)
+    b.add_argument("--min-free-mib", type=int, default=2048)
+    b.add_argument("--min-vram-mib", type=int, default=0)
+    b.add_argument("--wait", type=int, default=300)
+    b.add_argument("--keep-remote", action="store_true")
+    b.add_argument("blend", nargs="?", default=None)
+
+    bo = sub.add_parser("bob", help="Run Bob (.pipe -> GLB / PNG render) in cpu-light lane.")
+    bo.add_argument("pipe")
+    bo.add_argument("--out", type=Path, required=True)
+    bo.add_argument("--render", default="render.png")
+    bo.add_argument("--glb", default=None)
+    bo.add_argument("--size", default="640x360")
+    bo.add_argument("--spp", type=int, default=16)
+    bo.add_argument("--solid", action="store_true")
+    bo.add_argument("--target", default="auto")
+    bo.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    bo.add_argument("--job", default=None)
+    bo.add_argument("--wait", type=int, default=120)
+    bo.add_argument("--keep-remote", action="store_true")
+
+    ru = sub.add_parser("rubicon", help="Run Rubicon 3D model snapshot/contact-sheet/turntable.")
+    ru.add_argument("model")
+    ru.add_argument("--out", type=Path, required=True)
+    ru.add_argument("--views", default="iso,front,back,left,right")
+    ru.add_argument("--contact-sheet", action="store_true")
+    ru.add_argument("--turntable", action="store_true")
+    ru.add_argument("--width", type=int, default=1024)
+    ru.add_argument("--height", type=int, default=1024)
+    ru.add_argument("--size", type=int, default=720)
+    ru.add_argument("--frames", type=int, default=48)
+    ru.add_argument("--refresh-rubicon", action="store_true", help="Force re-syncing Rubicon runtime even when unchanged")
+    ru.add_argument("--target", default="auto")
+    ru.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    ru.add_argument("--job", default=None)
+    ru.add_argument("--wait", type=int, default=120)
+    ru.add_argument("--keep-remote", action="store_true")
+
+    en = sub.add_parser("encode", help="Encode image sequence or video with Blackwell RTX 5060 Ti NVENC.")
+    en.add_argument("source", help="Input video file or directory of PNG frames")
+    en.add_argument("--out", type=Path, required=True)
+    en.add_argument("--output-name", default=None)
+    en.add_argument("--pattern", default="frame_%04d.png", help="Filename pattern when source is a directory")
+    en.add_argument("--framerate", type=int, default=24)
+    en.add_argument("--codec", default="h264", choices=["h264", "hevc", "av1"])
+    en.add_argument("--preset", default="p4", help="NVENC preset (p1..p7)")
+    en.add_argument("--cq", type=int, default=20, help="Constant quality (lower = higher quality)")
+    en.add_argument("--nvenc", action=argparse.BooleanOptionalAction, default=True)
+    en.add_argument("--audio-copy", action="store_true")
+    en.add_argument("--target", default="room-pc")
+    en.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    en.add_argument("--job", default=None)
+    en.add_argument("--wait", type=int, default=180)
+    en.add_argument("--keep-remote", action="store_true")
+
+    bl = sub.add_parser("build", help="Offload Cargo, Node, C++, or containerized Linux builds/tests to room-pc.")
+    bl.add_argument("project", help="Local project directory")
+    bl.add_argument("--kind", default="custom", choices=["cargo", "node", "cpp", "custom"])
+    bl.add_argument("--target", default="room-pc")
+    bl.add_argument("--out", type=Path, default=None)
+    bl.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+    bl.add_argument("--job", default=None)
+    bl.add_argument("--exclude", action="append", default=[])
+    bl.add_argument("--no-default-excludes", action="store_true")
+    bl.add_argument("--sync-delete", action="store_true")
+    bl.add_argument("--env", action="append", default=[])
+    bl.add_argument("--lock", default="cpu", choices=["auto", "gpu", "cpu", "none"])
+    bl.add_argument("--min-free-mib", type=int, default=2048)
+    bl.add_argument("--wait", type=int, default=600)
+    bl.add_argument("--linux-container", action="store_true", help="Run inside a Linux Docker container on room-pc (requires Docker Desktop running)")
+    bl.add_argument("--image", default="rust:1-bookworm", help="Docker image for --linux-container")
+
+    ba = sub.add_parser("batch", help="Run a JSON array of jobs concurrently across room-pc (heavy+cpu) & ubuntu.")
+    ba.add_argument("jobs", help="Path to JSON file or `-` for stdin")
+    ba.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
+
+    mp = sub.add_parser("map", help="Dynamic work-stealing map over items across room-pc (multi-slot) and optionally ubuntu (--split).")
+    mp.add_argument("--items", action="append", default=[], help="Comma-separated items (repeatable)")
+    mp.add_argument("--items-file", default=None, help="File with one item per line (or `-` for stdin)")
+    mp.add_argument("--chunk-size", type=int, default=1, help="Items per worker invocation (default: 1)")
+    mp.add_argument("--split", action="store_true", help="Also steal chunks on Ubuntu alongside room-pc (RAM-guarded)")
+    mp.add_argument("--room-workers", type=int, default=2, help="Max concurrent cpu-light workers on room-pc (default: 2)")
+    mp.add_argument("--ubuntu-min-free-mib", type=int, default=5120, help="Pause Ubuntu worker if free RAM drops below this (default: 5120)")
+    mp.add_argument("--out", type=Path, default=None, help="Local directory to merge outputs into")
+    mp.add_argument("--keep-remote", action="store_true")
+    add_common_sync_args(mp)
+
+    pr = sub.add_parser("prune", help="Remove stale staged job folders on room-pc:~/cl-renders (live-safe: skips in-use jobs).")
+    pr.add_argument("--older-than", type=float, default=24.0)
+    pr.add_argument("--max-gb", type=float, default=None, help="Also evict oldest idle job folders until total size is under this GB cap")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.add_argument("--force", action="store_true")
+    pr.add_argument("--json", action="store_true")
+
+    hi = sub.add_parser("history", help="Show structured offload run telemetry history.")
+    hi.add_argument("--limit", type=int, default=25)
+    hi.add_argument("--json", action="store_true")
+
+    so = sub.add_parser("should-offload", help="Recommend ubuntu vs room-pc based on live RAM, locks, VRAM, and kind.")
+    so.add_argument("--kind", default="generic", choices=["generic", "cycles", "bake", "workbench", "encode", "sweep", "build"])
+    so.add_argument("--need-ram-mib", type=int, default=2048)
+    so.add_argument("--min-vram-mib", type=int, default=0)
+    so.add_argument("--json", action="store_true")
+
+    return p
+
+
+def main() -> int:
+    cfg = load_config()
+    parser = build_parser()
+    raw_argv = sys.argv[1:]
+    trailing_cmd: list[str] = []
+    if raw_argv and raw_argv[0] in ("run", "submit", "blender", "build", "map") and "--" in raw_argv:
+        cut = raw_argv.index("--")
+        trailing_cmd = raw_argv[cut + 1 :]
+        raw_argv = raw_argv[:cut]
+    args = parser.parse_args(raw_argv)
+    if args.sub == "blender":
+        args.extra = trailing_cmd
+    elif args.sub in ("run", "submit", "build", "map"):
+        args.command = trailing_cmd
+    dispatch = {
+        "status": cmd_status,
+        "deploy-worker": cmd_deploy_worker,
+        "setup-py-sci": cmd_setup_py_sci,
+        "run": cmd_run,
+        "submit": cmd_submit,
+        "jobs": cmd_jobs,
+        "wait": cmd_wait,
+        "collect": cmd_wait,
+        "logs": cmd_logs,
+        "cancel": cmd_cancel,
+        "blender": cmd_blender,
+        "bob": cmd_bob,
+        "rubicon": cmd_rubicon,
+        "encode": cmd_encode,
+        "build": cmd_build,
+        "batch": cmd_batch,
+        "map": cmd_map,
+        "prune": cmd_prune,
+        "history": cmd_history,
+        "should-offload": cmd_should_offload,
+    }
+    return dispatch[args.sub](args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

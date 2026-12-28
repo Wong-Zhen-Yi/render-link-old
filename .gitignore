@@ -1,0 +1,6 @@
+/target
+
+.tmp/
+
+# Cargo settings generated in a local thread worktree.
+/.cargo/config.toml
