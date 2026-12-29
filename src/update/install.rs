@@ -1,8 +1,10 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -12,9 +14,13 @@ use super::{PROGRAMS, digest, filename};
 use crate::pool::participation::idle_gate;
 
 const MARKER: &str = ".render-link-version";
+const STAGING_PREFIX: &str = ".render-link-update-";
+const STAGING_LOCK: &str = ".lock";
+const LEGACY_STALE_AGE: Duration = Duration::from_secs(10 * 60);
 
 pub struct Staged {
     pub(super) dir: TempDir,
+    _lock: File,
     pub(super) hashes: Vec<String>,
     exe: PathBuf,
     version: String,
@@ -48,8 +54,9 @@ impl Staged {
                 "Install rl and render-link together in a writable directory"
             );
         }
+        prune_stale_staging_dirs(bin);
         let dir = tempfile::Builder::new()
-            .prefix(".render-link-update-")
+            .prefix(STAGING_PREFIX)
             .tempdir_in(bin)
             .context("Render Link needs a writable install directory")?;
         #[cfg(unix)]
@@ -57,8 +64,16 @@ impl Staged {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         }
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(STAGING_LOCK))?;
+        lock.lock()?;
         Ok(Self {
             dir,
+            _lock: lock,
             hashes: Vec::new(),
             exe,
             version: version.into(),
@@ -134,8 +149,80 @@ impl Staged {
             }
             return Err(error).context("Could not install update. Previous version restored");
         }
+        // Release the staging lock before TempDir::drop attempts removal.
+        // On Windows the old executable renamed to *.old may stay locked until
+        // this process exits; the restarted process prunes the leftover folder.
+        drop(self._lock);
         Ok(self.exe)
     }
+}
+
+/// Removes stale `.render-link-update-*` staging directories left behind after a
+/// Windows self-swap (where the old running `.exe` stays locked until exit) or
+/// an interrupted update. Skips any directory actively locked by a live updater.
+/// Returns `true` when any matching directory could not yet be removed (for
+/// example while the previous Windows process is still exiting).
+fn prune_stale_staging_dirs(bin: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(bin) else {
+        return false;
+    };
+    let mut remaining = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let lock_path = path.join(STAGING_LOCK);
+        let lock_guard = if lock_path.exists() {
+            let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
+                remaining = true;
+                continue;
+            };
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    // An active updater owns this directory.
+                    continue;
+                }
+                Err(TryLockError::Error(_)) => {
+                    remaining = true;
+                    continue;
+                }
+            }
+        } else {
+            // Legacy staging directory created before `.lock` existed: prune
+            // immediately if it holds a `.old` post-swap backup, or once old
+            // enough that no legacy download could still be active.
+            let has_backup = PROGRAMS
+                .iter()
+                .any(|p| path.join(format!("{p}.old")).exists());
+            let is_old = meta
+                .modified()
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age >= LEGACY_STALE_AGE);
+            if !has_backup && !is_old {
+                continue;
+            }
+            None
+        };
+        // Drop the handle before removal so Windows permits deleting `.lock`.
+        drop(lock_guard);
+        if fs::remove_dir_all(&path).is_err() {
+            remaining = true;
+        }
+    }
+    remaining
 }
 
 pub fn restart(exe: &Path, args: &[&str]) -> Result<()> {
@@ -158,16 +245,28 @@ pub fn restart(exe: &Path, args: &[&str]) -> Result<()> {
 pub struct InstalledUpdate {
     pub exe: PathBuf,
     initial: Option<String>,
+    retry_prune: AtomicBool,
 }
 
 impl InstalledUpdate {
     pub fn new() -> Result<Self> {
         let exe = resolve_exe(std::env::current_exe()?);
+        let remaining = exe.parent().is_some_and(prune_stale_staging_dirs);
         let initial = fs::read_to_string(exe.with_file_name(MARKER)).ok();
-        Ok(Self { exe, initial })
+        Ok(Self {
+            exe,
+            initial,
+            retry_prune: AtomicBool::new(remaining),
+        })
     }
 
     pub fn ready(&self) -> Result<Option<File>> {
+        if self.retry_prune.load(Ordering::Relaxed)
+            && let Some(bin) = self.exe.parent()
+            && !prune_stale_staging_dirs(bin)
+        {
+            self.retry_prune.store(false, Ordering::Relaxed);
+        }
         if let Ok(value) = fs::read_to_string(self.exe.with_file_name(MARKER))
             && Some(&value) != self.initial.as_ref()
             && semver::Version::parse(&value)? > semver::Version::parse(super::VERSION)?
@@ -257,6 +356,67 @@ mod tests {
             assert_eq!(fs::read(link_bin.path().join(filename(p)))?, b"new");
         }
         assert_eq!(fs::read_to_string(real_bin.path().join(MARKER))?, "1.2.3");
+        Ok(())
+    }
+
+    #[test]
+    fn prune_removes_stale_staging_dirs_and_preserves_active_and_unrelated_entries() -> Result<()> {
+        let bin = tempfile::tempdir()?;
+        for p in PROGRAMS {
+            fs::write(bin.path().join(filename(p)), b"bin")?;
+        }
+        let unrelated = bin.path().join("other-dir");
+        fs::create_dir(&unrelated)?;
+
+        // 1. Active Staged directory holding `.lock` must be kept.
+        let active = Staged::new(bin.path().join(filename("rl")), "1.2.3")?;
+        let active_path = active.dir.path().to_path_buf();
+
+        // 2. Abandoned directory with an unlocked `.lock` must be pruned.
+        let abandoned = bin.path().join(".render-link-update-abandoned");
+        fs::create_dir(&abandoned)?;
+        fs::write(abandoned.join(STAGING_LOCK), b"")?;
+        fs::write(abandoned.join("render-link.old"), b"old")?;
+
+        // 3. Legacy post-swap directory (no `.lock`, has `render-link.old`) must be pruned.
+        let legacy_done = bin.path().join(".render-link-update-legacy-done");
+        fs::create_dir(&legacy_done)?;
+        fs::write(legacy_done.join("render-link.old"), b"old")?;
+
+        // 4. Fresh legacy directory (no `.lock`, no `.old`) must be kept in case
+        //    an older binary is still downloading into it.
+        let legacy_fresh = bin.path().join(".render-link-update-legacy-fresh");
+        fs::create_dir(&legacy_fresh)?;
+        fs::write(legacy_fresh.join("rl"), b"partial")?;
+
+        assert!(!prune_stale_staging_dirs(bin.path()));
+        assert!(
+            active_path.is_dir(),
+            "active staging dir must not be pruned"
+        );
+        assert!(
+            !abandoned.exists(),
+            "abandoned staging dir should be pruned"
+        );
+        assert!(
+            !legacy_done.exists(),
+            "legacy post-swap staging dir should be pruned"
+        );
+        assert!(
+            legacy_fresh.is_dir(),
+            "fresh legacy staging dir without .old should be kept"
+        );
+        assert!(unrelated.is_dir(), "unrelated dirs must stay untouched");
+
+        // Once the active Staged drops, a second prune removes anything left behind.
+        let kept_path = active.dir.keep();
+        drop(active._lock);
+        assert!(kept_path.is_dir());
+        assert!(!prune_stale_staging_dirs(bin.path()));
+        assert!(
+            !kept_path.exists(),
+            "unlocked staging dir should be pruned once Staged is dropped"
+        );
         Ok(())
     }
 }
