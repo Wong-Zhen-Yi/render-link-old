@@ -6,6 +6,7 @@ pub mod gui;
 pub mod mcp;
 pub mod pool;
 pub mod process;
+pub mod transport;
 mod update;
 pub mod util;
 
@@ -40,7 +41,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check Render Link, Computer Link and load guards across the pool.
+    /// Check Render Link, SSH/Tailscale transport, and load guards across the pool.
     Health {
         #[arg(long, default_value_t = pool::guard::DEFAULT_GUARD_PORT)]
         port: u16,
@@ -73,7 +74,7 @@ enum Command {
     },
     /// Serve Render Link tools to coding agents over MCP on stdin and stdout.
     Mcp,
-    /// Backwards-compatible alias for `rl <subcommand>` (matches `cl pool ...`).
+    /// Backwards-compatible alias for `rl <subcommand>`.
     #[command(hide = true)]
     Pool {
         #[command(subcommand)]
@@ -209,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_link_syntax_forwards_child_options() {
+    fn positional_device_syntax_forwards_child_options() {
         for action in ["run", "submit"] {
             let args = run_args(&[
                 "rl", action, "--job", "preview", "room-pc", "tool", "--json", "--target", "test",

@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::{
     pool::{self, NodeStatus, PoolConfig, guard, jobs, participation},
-    update, util,
+    transport, update, util,
 };
 
 fn state(node: &NodeStatus) -> &'static str {
@@ -228,12 +228,11 @@ pub async fn health(port: u16, as_json: bool) -> Result<()> {
         let (name, status) = result?;
         guards.insert(name, status);
     }
-    let cl = util::cl_exe();
-    let transport = cl.is_file().then_some(&cl);
+    let transport_health = transport::health();
     if as_json {
         println!(
             "{}",
-            json!({"version":update::VERSION, "computer_link":transport, "participation":participation, "guard_port":port, "guards":guards})
+            json!({"version":update::VERSION, "transport":transport_health, "participation":participation, "guard_port":port, "guards":guards})
         );
     } else {
         println!(
@@ -242,10 +241,20 @@ pub async fn health(port: u16, as_json: bool) -> Result<()> {
             util::local_hostname()
         );
         println!(
-            "Computer Link    {}",
-            transport
+            "SSH              {}",
+            transport_health
+                .ssh
+                .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found (needed for remote jobs)".into())
+        );
+        println!(
+            "Tailscale        {}",
+            transport_health
+                .tailscale
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not found (optional peer discovery)".into())
         );
         println!(
             "Local pool       {}",

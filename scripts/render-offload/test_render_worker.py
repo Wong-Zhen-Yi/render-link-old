@@ -50,7 +50,7 @@ class ParticipationTest(WorkerTestCase):
         super().setUp()
         self.setting = self.w.ALTERRA_DIR / "pool-participation.json"
         self.w.ALTERRA_DIR.mkdir(parents=True)
-        self.cl = os.environ.get("CL_TEST_POOL_BINARY")
+        self.cl = os.environ.get("RL_TEST_POOL_BINARY")
 
     def switch(self, enabled):
         if self.cl:
@@ -65,7 +65,7 @@ class ParticipationTest(WorkerTestCase):
         return json.loads(result.stdout)
 
     def spec(self, name, body, **extra):
-        path = self.home / "cl-renders" / name / "spec.json"
+        path = self.home / "rl-renders" / name / "spec.json"
         self.w.write_json_atomic(path, {
             "argv": [self.w.sys.executable, "-c", "from pathlib import Path; " + body],
             "run_id": name, "out_subdir": f"runs/{name}/out", "kind": "render",
@@ -183,7 +183,7 @@ Path(r'{out}/frame.png').write_bytes(b'finished frame')
     def test_native_status_and_auto_map_respect_off_with_no_scheduler_config(self):
         if not self.cl:
             self.skipTest("cargo test supplies the native binary")
-        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        os.environ.pop("RL_GUARD_STATE_DIR", None)
         self.switch(False)
         status = self.pool("status", "--json")
         self.assertFalse(status["local"]["pool_enabled"])
@@ -199,10 +199,10 @@ Path(r'{out}/frame.png').write_bytes(b'finished frame')
         self.switch(True)
         self.assertTrue(self.pool("status", "--json")["local"]["pool_enabled"])
 
-    @unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "needs the native binary")
+    @unittest.skipUnless(os.environ.get("RL_TEST_POOL_BINARY"), "needs the native binary")
     def test_oversized_waiter_cannot_stall_smaller_jobs_or_hold_the_lane_after_cancel(self):
-        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
-        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        os.environ["RL_GUARD_FAKE_FREE_MIB"] = "16384"
+        os.environ.pop("RL_GUARD_STATE_DIR", None)
         args = ["--target", "local", "--lock", "cpu", "--memory-limit-mib", "0", "--json"]
         command = ["--", self.w.sys.executable, "-c", "pass"]
         native = self.home / ".cache/render-link/pool-runs"
@@ -219,10 +219,10 @@ Path(r'{out}/frame.png').write_bytes(b'finished frame')
         self.assertFalse((self.w.ALTERRA_DIR / "waiting-jobs" / (head + ".json")).exists())
         self.assertEqual(self.pool("run", *args, "--wait", "3", *command)["exit_code"], 0)
 
-    @unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "needs the native binary")
+    @unittest.skipUnless(os.environ.get("RL_TEST_POOL_BINARY"), "needs the native binary")
     def test_next_job_runs_after_timeout_or_failure(self):
-        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
-        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        os.environ["RL_GUARD_FAKE_FREE_MIB"] = "16384"
+        os.environ.pop("RL_GUARD_STATE_DIR", None)
         args = ["--target", "local", "--lock", "cpu", "--memory-limit-mib", "0", "--json"]
         command = ["--", self.w.sys.executable, "-c"]
         native = self.home / ".cache/render-link/pool-runs"
@@ -237,8 +237,8 @@ Path(r'{out}/frame.png').write_bytes(b'finished frame')
     def test_native_submit_wait_collects_while_off_and_rejects_new_work(self):
         if not self.cl:
             self.skipTest("cargo test supplies the native binary")
-        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
-        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        os.environ["RL_GUARD_FAKE_FREE_MIB"] = "16384"
+        os.environ.pop("RL_GUARD_STATE_DIR", None)
         release = self.home / "release"
         body = """from pathlib import Path
 import time, sys
@@ -273,13 +273,13 @@ Path(sys.argv[2]).write_bytes(b'complete')
         self.assertEqual(self.pool("run", *args, "pass")["exit_code"], 0)
 
 
-@unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "cargo test supplies the native binary")
+@unittest.skipUnless(os.environ.get("RL_TEST_POOL_BINARY"), "cargo test supplies the native binary")
 class NativeAdmissionTest(WorkerTestCase):
     def setUp(self):
         super().setUp()
-        os.environ.pop("CL_GUARD_STATE_DIR", None)
-        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
-        self.cl = os.environ["CL_TEST_POOL_BINARY"]
+        os.environ.pop("RL_GUARD_STATE_DIR", None)
+        os.environ["RL_GUARD_FAKE_FREE_MIB"] = "16384"
+        self.cl = os.environ["RL_TEST_POOL_BINARY"]
 
     def command(self, *opts, body="pass", wait=0):
         return [self.cl, "pool", "run", "--target", "local", "--kind", "test",
@@ -326,7 +326,7 @@ class NativeAdmissionTest(WorkerTestCase):
     def test_new_reservation_closes_stale_idle_snapshot_until_active_handoff(self):
         # Admission must see a just-accepted import before the next guard tick.
         snap = json.loads(subprocess.check_output([self.cl, "pool", "status", "--json"]))["local"]["guard"]
-        os.environ.pop("CL_GUARD_FAKE_FREE_MIB")
+        os.environ.pop("RL_GUARD_FAKE_FREE_MIB")
         self.w.write_json_atomic(self.w.ALTERRA_DIR / "guard-state.json", snap)
         record = {"run_id": "import", "job": "import", "kind": "build", "pid": os.getpid(),
                   "owner": "test", "priority": 50, "reason": "starting local job", "queued_ms": 1,
@@ -643,7 +643,7 @@ class SecondSlotTest(WorkerTestCase):
     def test_two_renders_overlap_on_a_small_computer(self):
         specs = []
         for name in ("one", "two"):
-            path = self.home / "cl-renders" / name / "spec.json"
+            path = self.home / "rl-renders" / name / "spec.json"
             self.w.write_json_atomic(path, {
                 "argv": [self.w.sys.executable, "-c", """from pathlib import Path
 import time
@@ -804,7 +804,7 @@ class SettledIndexTest(WorkerTestCase):
 class BlenderDelegationTest(WorkerTestCase):
     def setUp(self):
         super().setUp()
-        self.cl = os.environ.get("CL_TEST_POOL_BINARY")
+        self.cl = os.environ.get("RL_TEST_POOL_BINARY")
 
     def load_render_offload(self):
         script = Path(__file__).with_name("render-offload")
@@ -825,7 +825,7 @@ class BlenderDelegationTest(WorkerTestCase):
             "excluded": [],
             "workers": {
                 "ubuntu": {"kind": "local"},
-                "room-pc": {"device": "room-pc", "os": "windows", "staging_root": "cl-renders"},
+                "room-pc": {"device": "room-pc", "os": "windows", "staging_root": "rl-renders"},
             },
         }
         parser = ro.build_parser()

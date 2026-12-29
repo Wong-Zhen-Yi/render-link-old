@@ -147,11 +147,22 @@ pub fn set_state(enabled: Option<bool>, scope: Option<JobScope>) -> Result<()> {
 
 // Use the configured SSH transport even when the target is out of the pool.
 // The guard is read-only, and a queued job couldn't turn its own worker back on.
-fn remote_participation_command(
+async fn remote_participation_command(
     cfg: &super::PoolConfig,
     device: &str,
     subargs: &str,
 ) -> Result<tokio::process::Command> {
+    let (worker, remote_cmd, via) = remote_participation_spec(cfg, device, subargs)?;
+    let mut cmd = crate::transport::ssh_command(&worker, via, &remote_cmd).await;
+    cmd.stdin(std::process::Stdio::null());
+    Ok(cmd)
+}
+
+fn remote_participation_spec(
+    cfg: &super::PoolConfig,
+    device: &str,
+    subargs: &str,
+) -> Result<(super::WorkerConfig, String, crate::util::Route)> {
     let worker = cfg
         .workers
         .iter()
@@ -161,6 +172,7 @@ fn remote_participation_command(
                 && !cfg.is_excluded(&w.name)
                 && !cfg.is_excluded(device)
         })
+        .cloned()
         .context("Computer is no longer an enabled pool worker")?;
     ensure!(
         !device.is_empty()
@@ -169,24 +181,12 @@ fn remote_participation_command(
         "Invalid remote computer"
     );
     let via = crate::util::Route::from_arg(&cfg.default_via)?;
-    let (shell, exe) = if worker.os.eq_ignore_ascii_case("windows") {
-        ("cmd", r#""%USERPROFILE%\.local\bin\rl.exe""#)
+    let remote_cmd = if worker.os.eq_ignore_ascii_case("windows") {
+        format!(r#""%USERPROFILE%\.local\bin\rl.exe" participation {subargs}"#)
     } else {
-        ("sh", r#""$HOME/.local/bin/rl""#)
+        format!(r#""$HOME/.local/bin/rl" participation {subargs}"#)
     };
-    let mut cmd = tokio::process::Command::new(super::current_exe_or_cl());
-    super::hide_window(&mut cmd);
-    cmd.args([
-        "run",
-        "--via",
-        via.as_arg(),
-        "--shell",
-        shell,
-        &worker.device,
-    ])
-    .arg(format!("{exe} participation {subargs}"))
-    .stdin(std::process::Stdio::null());
-    Ok(cmd)
+    Ok((worker, remote_cmd, via))
 }
 
 #[cfg(test)]
@@ -195,18 +195,24 @@ fn remote_command(
     device: &str,
     enabled: bool,
 ) -> Result<tokio::process::Command> {
-    remote_participation_command(cfg, device, if enabled { "on" } else { "off" })
+    let (worker, remote_cmd, _via) =
+        remote_participation_spec(cfg, device, if enabled { "on" } else { "off" })?;
+    let dest = worker.host.as_deref().unwrap_or(&worker.device);
+    let mut cmd = crate::transport::ssh_command_for_dest(&worker, dest, &remote_cmd);
+    cmd.stdin(std::process::Stdio::null());
+    Ok(cmd)
 }
 
 pub(crate) async fn set_remote(device: &str, enabled: bool) -> Result<Status> {
     let subargs = if enabled { "on" } else { "off" };
-    let mut cmd = remote_participation_command(&super::PoolConfig::load()?, device, subargs)?;
+    let mut cmd =
+        remote_participation_command(&super::PoolConfig::load()?, device, subargs).await?;
     let output = super::run_command_output(&mut cmd, Some(std::time::Duration::from_secs(15)))
         .await
-        .context("Could not run Computer Link")?;
+        .context("Could not run SSH")?;
     ensure!(
         output.status.success(),
-        "Computer Link failed ({}): {}",
+        "SSH command failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
@@ -221,13 +227,14 @@ pub(crate) async fn set_remote(device: &str, enabled: bool) -> Result<Status> {
 
 pub(crate) async fn set_remote_scope(device: &str, scope: JobScope) -> Result<Status> {
     let subargs = format!("--scope {}", scope.as_cli_arg());
-    let mut cmd = remote_participation_command(&super::PoolConfig::load()?, device, &subargs)?;
+    let mut cmd =
+        remote_participation_command(&super::PoolConfig::load()?, device, &subargs).await?;
     let output = super::run_command_output(&mut cmd, Some(std::time::Duration::from_secs(15)))
         .await
-        .context("Could not run Computer Link")?;
+        .context("Could not run SSH")?;
     ensure!(
         output.status.success(),
-        "Computer Link failed ({}): {}",
+        "SSH command failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
@@ -424,32 +431,20 @@ mod tests {
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            args(remote_command(&cfg, "test-worker", false)?),
-            [
-                "run",
-                "--via",
-                "lan",
-                "--shell",
-                "cmd",
-                "Test-Worker",
-                r#""%USERPROFILE%\.local\bin\rl.exe" participation off"#
-            ]
-        );
+        let win_args = args(remote_command(&cfg, "test-worker", false)?);
+        assert!(win_args.ends_with(&[
+            "--".to_owned(),
+            "Test-Worker".to_owned(),
+            r#""%USERPROFILE%\.local\bin\rl.exe" participation off"#.to_owned(),
+        ]));
         for os in ["linux", "macos"] {
             cfg.workers[0].os = os.into();
-            assert_eq!(
-                args(remote_command(&cfg, "test-worker", true)?),
-                [
-                    "run",
-                    "--via",
-                    "lan",
-                    "--shell",
-                    "sh",
-                    "Test-Worker",
-                    r#""$HOME/.local/bin/rl" participation on"#
-                ]
-            );
+            let unix_args = args(remote_command(&cfg, "test-worker", true)?);
+            assert!(unix_args.ends_with(&[
+                "--".to_owned(),
+                "Test-Worker".to_owned(),
+                r#""$HOME/.local/bin/rl" participation on"#.to_owned(),
+            ]));
         }
         assert!(remote_command(&cfg, "studio", true).is_err());
         cfg.excluded.push("studio".into());

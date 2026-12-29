@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-/// Network route passed through to Computer Link (`cl run` / `cl send` / `cl sync`).
+/// Network route preference used by Render Link's built-in SSH/Tailscale transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Route {
@@ -170,54 +170,6 @@ pub fn spawn_detached_hidden(command: &mut Command) -> std::io::Result<std::proc
     }
 }
 
-/// Locates the Computer Link CLI (`cl` / `computer-link`) used for remote SSH
-/// execution, fast LAN file transfers, folder sync, and device discovery.
-pub fn cl_exe() -> PathBuf {
-    if let Some(override_bin) = std::env::var_os("RENDER_LINK_CL_BIN")
-        .or_else(|| std::env::var_os("CL_BIN"))
-        .filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(override_bin);
-    }
-    if let Some(home) = crate::pool::home_dir() {
-        #[cfg(windows)]
-        let candidates = [
-            home.join(r"AppData\Local\computer-link\bin\computer-link.exe"),
-            home.join(r".local\share\computer-link\bin\computer-link.exe"),
-            home.join(r".local\bin\computer-link.exe"),
-            home.join(r".local\bin\cl.exe"),
-        ];
-        #[cfg(not(windows))]
-        let candidates = [
-            home.join(".local/share/computer-link/bin/computer-link"),
-            home.join(".local/bin/cl"),
-        ];
-        for cand in candidates {
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    // Prefer native `.exe` on PATH over `.cmd` wrappers on Windows so
-    // `CreateProcessW` launches directly without cmd.exe quoting issues.
-    #[cfg(windows)]
-    if let Some(found) = find_in_path(&["computer-link.exe", "cl.exe", "cl.cmd"]) {
-        return found;
-    }
-    #[cfg(not(windows))]
-    if let Some(found) = find_in_path(&["computer-link", "cl"]) {
-        return found;
-    }
-    #[cfg(windows)]
-    if let Some(home) = crate::pool::home_dir() {
-        let cmd = home.join(r".local\bin\cl.cmd");
-        if cmd.is_file() {
-            return cmd;
-        }
-    }
-    PathBuf::from("cl")
-}
-
 /// Searches `PATH` in order for the first matching filename from `names`.
 pub(crate) fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -307,7 +259,7 @@ fn macos_local_hostname() -> Option<&'static str> {
     NAME.get_or_init(|| {
         // On macOS, DHCP/DNS reverse lookups frequently set `gethostname()` to
         // a raw IP address (e.g. `192.168.1.9` -> short name `192`). Prefer
-        // the stable Bonjour LocalHostName (which matches Computer Link).
+        // the stable Bonjour LocalHostName.
         Command::new("/usr/sbin/scutil")
             .args(["--get", "LocalHostName"])
             .stdin(Stdio::null())
@@ -514,11 +466,11 @@ mod tests {
     fn find_in_path_prefers_names_in_priority_order() -> Result<()> {
         let d1 = tempfile::tempdir()?;
         let d2 = tempfile::tempdir()?;
-        std::fs::write(d1.path().join("cl.cmd"), b"@echo off\n")?;
-        std::fs::write(d2.path().join("computer-link.exe"), b"exe")?;
+        std::fs::write(d1.path().join("tool.cmd"), b"@echo off\n")?;
+        std::fs::write(d2.path().join("tool.exe"), b"exe")?;
         let joined = std::env::join_paths([d1.path(), d2.path()])?;
-        let found = find_in_path_var(&joined, &["computer-link.exe", "cl.exe", "cl.cmd"]);
-        assert_eq!(found, Some(d2.path().join("computer-link.exe")));
+        let found = find_in_path_var(&joined, &["tool.exe", "tool.cmd"]);
+        assert_eq!(found, Some(d2.path().join("tool.exe")));
         Ok(())
     }
 

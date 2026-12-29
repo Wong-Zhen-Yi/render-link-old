@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remote compute & render worker executed on Windows, Linux or macOS over Computer Link.
+"""Remote compute & render worker executed on Windows, Linux or macOS over SSH.
 
 Provides:
   - `status`: JSON host telemetry (CPU, RAM, disk, GPU/VRAM, locks, active jobs, toolchains)
@@ -81,12 +81,11 @@ CPU_LOCK_PATH = LOCK_PATH.with_name("cpu-light.lock")
 CPU_LIGHT_SLOTS = 2
 CPU_LIGHT_MIN_RAM_FOR_PARALLEL_MIB = 8192
 ACTIVE_JOBS_DIR = ALTERRA_DIR / "active-jobs"
-STAGING_ROOT = HOME / "cl-renders"
+STAGING_ROOT = HOME / "rl-renders"
 SHARED_ROOT = STAGING_ROOT / "_shared"
 STATE_ROOT = STAGING_ROOT / "_runs"
 # Not named *.json, because every reader of STATE_ROOT treats those as run records.
 SETTLED_INDEX = STATE_ROOT / "settled-runs.index"
-RUBICON_RUNTIME = STAGING_ROOT / "rubicon-runtime"
 PY_SCI_DIR = HOME / ".local" / "share" / "render-offload" / "py-sci"
 DEFAULT_SCI_PACKAGES = [
     "numpy",
@@ -688,8 +687,6 @@ def detect_renderers(env: dict[str, str]) -> dict[str, str | None]:
     }
     sci = py_sci_python()
     tools["py-sci"] = str(sci) if sci else None
-    rubicon_entry = RUBICON_RUNTIME / "src" / "model-render.ts"
-    tools["rubicon"] = str(rubicon_entry) if rubicon_entry.is_file() else None
     return tools
 
 
@@ -1553,7 +1550,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
         "work": str(work_dir),
         "shared": str(shared_dir),
         "mount": str(SHARED_ROOT),
-        "rubicon": str(RUBICON_RUNTIME),
         "py_sci": str(renderers.get("py-sci") or sys.executable),
         "python": str(renderers.get("py-sci") if py_env == "sci" and renderers.get("py-sci") else (renderers.get("python3") or sys.executable)),
         "blender": str(renderers.get("blender") or "blender"),
@@ -1568,7 +1564,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     env["RENDER_WORK"] = str(work_dir)
     env["RENDER_SHARED"] = str(shared_dir)
     env["RENDER_MOUNT"] = str(SHARED_ROOT)
-    env["RENDER_RUBICON"] = str(RUBICON_RUNTIME)
     env.setdefault("UV_PYTHON_PREFERENCE", "only-system")
     env.setdefault("UV_PYTHON", str(renderers.get("python3") or sys.executable))
     if renderers.get("py-sci"):
@@ -1608,7 +1603,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     kind = infer_job_kind(spec, cmd0_resolved)
     require_job_scope(spec, kind)
     priority = int(spec.get("priority", 50))
-    owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
+    owner = str(spec.get("owner") or os.environ.get("RL_JOB_OWNER") or "render-offload")
     whole_gpu = bool(spec.get("whole_gpu", False))
     # Any heavy job may use the second slot when it fits. `gpu_slots: 2` only
     # still matters for a card whose memory cannot be measured.
@@ -2102,7 +2097,7 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
             if spec.get("out_subdir")
             else "out"
         )
-        owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
+        owner = str(spec.get("owner") or os.environ.get("RL_JOB_OWNER") or "render-offload")
         if not state_file.exists():
             write_json_atomic(
                 state_file,
@@ -2333,7 +2328,7 @@ def cmd_prune(older_than_hours: float, dry_run: bool, force: bool, max_gb: float
     now = time.time()
     cutoff = now - max(0.0, older_than_hours) * 3600.0
     protected = (
-        {"rubicon-runtime", "_runs", "_shared"}
+        {"_runs", "_shared"}
         | {str(j.get("job")) for j in active}
         | {str(q.get("job")) for q in queued}
     )

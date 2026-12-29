@@ -251,11 +251,8 @@ fn peers(cfg: &PoolConfig, devices: &[DeviceEntry], local: &str) -> BTreeMap<Str
         }
         if let Some(peer) = peers.get_mut(&name) {
             peer.host = host;
-        } else if device.path != "offline"
-            && device
-                .app
-                .as_deref()
-                .is_some_and(|a| a.starts_with("hosting"))
+        } else if device.online
+            && device.path != "offline"
             && !peers.contains_key(&host)
             && !address.is_loopback()
         {
@@ -421,15 +418,20 @@ mod tests {
             "excluded":["skipped", "mac"]
         }))
         .unwrap();
-        let devices = ["room", "other", "off", "mac", "me", "new", "unhosted"]
+        let devices = ["room", "other", "off", "mac", "me", "new", "offline-pc"]
             .into_iter()
             .enumerate()
             .map(|(i, name)| DeviceEntry {
                 name: name.to_owned(),
+                dns_name: None,
                 address: Some(format!("100.64.0.{}", i + 1)),
-                path: "direct".into(),
-                app: (name != "unhosted").then(|| "hosting, ready".into()),
-                commit: None,
+                os: None,
+                online: name != "offline-pc",
+                path: if name == "offline-pc" {
+                    "offline".into()
+                } else {
+                    "direct".into()
+                },
             })
             .collect::<Vec<_>>();
         let peers = peers(&cfg, &devices, "ME");

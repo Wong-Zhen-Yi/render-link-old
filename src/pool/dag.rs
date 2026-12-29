@@ -173,7 +173,7 @@ pub fn validate_dag(spec: &PipelineSpec) -> Result<Vec<String>> {
                 !super::exec::is_blender_job(task.kind.as_deref(), &task.cmd, task_files),
                 "pipeline task `{id}` cannot pool or fan out Blender jobs across machines; \
                  run a single Blender task (without `map`) or delegate a single job with \
-                 `cl pool run` / `cl pool submit`"
+                 `rl run` / `rl submit`"
             );
         }
         if let Some(lock) = task.lock.as_deref() {
@@ -802,7 +802,7 @@ mod tests {
         let cfg = PoolConfig {
             version: 1,
             default_via: "auto".into(),
-            remote_staging_root: "cl-renders".into(),
+            remote_staging_root: "rl-renders".into(),
             local_min_free_mib: 0,
             mount_local: None,
             excluded: Vec::new(),

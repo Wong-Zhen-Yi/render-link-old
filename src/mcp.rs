@@ -32,7 +32,7 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 const INSTRUCTIONS: &str = "Render Link schedules heavy commands (renders, bakes, Unreal, encodes, \
 builds, test runs, sweeps) across your computers behind shared CPU/GPU locks and a RAM/VRAM load \
-guard, using Computer Link (`cl`) for fast LAN/Tailscale transport. \
+guard, using built-in Tailscale discovery and OpenSSH transport. \
 Use `pool_workloads` for job kinds, CPU/GPU estimates and examples. Pin model jobs to a prepared target. \
 Call `pool_status` first for a one-shot overview of machines, RAM, GPU/VRAM, locks, shared mount, \
 active jobs, and recent pool joins. Use `pool_joins` with `after` set to `join_cursor` and a positive `timeout_seconds` to wait for new participants. \

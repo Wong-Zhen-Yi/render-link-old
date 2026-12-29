@@ -2,7 +2,7 @@
 
 Multi-machine render offload, compute pool scheduler, RAM/VRAM load guard, MCP server, and desktop monitor across **Linux, Windows, and macOS**.
 
-Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so remote desktop & file transport stay focused while heavy render/bake/Unreal/build scheduling lives in its own dedicated app. Render Link uses Computer Link (`cl run`, `cl send`, `cl get`, `cl sync`, `cl devices`) as its LAN/Tailscale transport layer.
+Render Link is a standalone app for heavy render, bake, Unreal, encode, and build scheduling across your computers. It discovers peers directly via Tailscale (`tailscale status --json`) and transfers files and runs remote worker commands over OpenSSH (`ssh`).
 
 ## Features
 
@@ -21,7 +21,7 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 
 ## Terminal quick start
 
-Like Computer Link, Render Link accepts a computer name followed by a command. Use `local` for this computer, a target from `rl devices` for a specific worker, or `auto` to let the scheduler choose. Put Render Link options before the target. Arguments after the program name belong to that program.
+Render Link accepts a computer name followed by a command. Use `local` for this computer, a target from `rl devices` for a specific worker, or `auto` to let the scheduler choose. Put Render Link options before the target. Arguments after the program name belong to that program.
 
 ```sh
 rl devices
@@ -49,7 +49,7 @@ Set `--wait` for queueing and `--timeout` for execution, both in seconds. A wait
 
 Run the updated guard on participating computers and reconnect each agent's Render Link MCP server. On a receiving computer, the guard and MCP servers share one background survey. The guard keeps recording joins while agents are disconnected. **Connections** shows the latest join for one minute.
 
-The first survey establishes a quiet baseline. Render Link checks configured peers' guards on port 47825 about every 10 seconds and refreshes Computer Link's list of online hosts about once a minute. A new computer must report that its pool switch is on. An off/on cycle counts as a rejoin. A missed response alone does not. Disabled workers and excluded devices are skipped. Discovery never adds workers or changes permissions. A join with `configured: false` means the computer still needs a local worker entry before it can receive jobs from here. For workers without a guard, participation is checked when an agent calls `pool_status`.
+The first survey establishes a quiet baseline. Render Link checks configured peers' guards on port 47825 about every 10 seconds and refreshes Tailscale's list of online peers about once a minute. A new computer must report that its pool switch is on. An off/on cycle counts as a rejoin. A missed response alone does not. Disabled workers and excluded devices are skipped. Discovery never adds workers or changes permissions. A join with `configured: false` means the computer still needs a local worker entry before it can receive jobs from here. For workers without a guard, participation is checked when an agent calls `pool_status`.
 
 - Initialized MCP sessions receive a `notifications/message` notice with `data.event` set to `pool_joined`. Clients can filter these with `logging/setLevel`. A notice may appear only in a client log and cannot wake a closed agent.
 - `pool_status` includes the three most recent joins and a `join_cursor`. Call `pool_joins` with `{}` to read up to 32 events retained on this computer, including after a restart.
@@ -59,9 +59,9 @@ The first survey establishes a quiet baseline. Render Link checks configured pee
 
 The monitor opens on **Connections**. Search the sidebar for a computer, or select it on the graph. The details panel shows the selected computer’s memory, GPU and current jobs. Use the panel buttons in the header to make more room for the graph or timeline. Narrow windows collapse the sidebar to icons and show details below the graph. Link times measure guard requests, including address lookup. A missing response means guard data is unavailable.
 
-Use the switch on a computer’s card to let it accept pool jobs or take it out of the pool. Switching off lets running work finish and blocks queued and new jobs. The guard and Computer Link stay available so you can switch the computer back on. The header and tray switches control this computer only.
+Use the switch on a computer’s card to let it accept pool jobs or take it out of the pool. Switching off lets running work finish and blocks queued and new jobs. The guard and SSH access stay available so you can switch the computer back on. The header and tray switches control this computer only.
 
-Remote switches appear when a configured computer’s guard reports its participation setting. They use Computer Link SSH access to run `rl participation on` or `off` from the remote account’s `.local/bin` directory. The monitor checks the setting again through the guard after each change.
+Remote switches appear when a configured computer’s guard reports its participation setting. They use OpenSSH (`ssh`) to run `rl participation on` or `off` from the remote account’s `.local/bin` directory. The monitor checks the setting again through the guard after each change.
 
 - **Frames** groups numbered image files by job, output folder, prefix, and extension. Select a frame or follow the newest file. Gaps indicate numbers absent from the scan. The monitor indexes up to 512 recent outputs on this computer, including retrieved remote results.
 - **Timeline** compares queue and execution intervals across computers. Select a job to open its details. Records without enough timing data remain available in **Jobs**, alongside logs, cancellation controls, and the output browser.
@@ -79,9 +79,9 @@ Run `rl update --check` to check for a signed release or `rl update` to install 
 
 **Settings → Software updates** checks GitHub Releases through the signed-in GitHub CLI. Release builds check on startup and every six hours. Enable automatic installation to apply signed updates when local jobs have finished, or use **Check for updates** and **Install when idle**. See [setup and release signing](docs/updates.md).
 
-## Compatibility
+## Configuration & State
 
-Render Link reads `~/.config/render-link/pool.json` and falls back seamlessly to `~/.config/computer-link/pool.json` and `~/.config/render-offload/workers.json`. It shares the `~/.local/share/Alterra/` lock, guard-state, and participation files with `render-worker.py` and also reads existing `~/.cache/computer-link/` job records so active jobs are never interrupted during transition.
+Render Link reads `~/.config/render-link/pool.json` (falling back to `~/.config/render-offload/workers.json`). Each worker entry supports optional `host`, `user`, and `ssh_port` fields in addition to `name`, `device`, `os`, `cpu_slots`, and `gpu_slots`, and honors entries in `~/.ssh/config`. It shares `~/.local/share/Alterra/` lock, guard-state, and participation files with `render-worker.py` and stores local job records under `~/.cache/render-link/`.
 
 ## Build & Check
 

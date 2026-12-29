@@ -1,4 +1,4 @@
-//! The local switch is independent of hosting and remote device surveys.
+//! Local compute pool participation controls.
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Ui};
@@ -112,7 +112,7 @@ fn controls(ui: &mut Ui, status: &Status, saving: bool, transferring: bool) -> O
     let mut enabled = status.enabled;
     let switch = widgets::switch(&mut enabled, "This computer");
     let changed = ui.add_enabled(!saving, switch)
-        .on_hover_text("Run background jobs here. Switching off lets current jobs finish and blocks queued and new jobs. Hosting stays unchanged.")
+        .on_hover_text("Run background jobs here. Switching off lets current jobs finish and blocks queued and new jobs.")
         .changed();
     let mut simple_only = status.job_scope.is_simple_only();
     let scope_changed = ui

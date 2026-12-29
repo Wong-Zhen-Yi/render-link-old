@@ -356,7 +356,7 @@ impl Default for RendersView {
                 recent: Vec::new(),
             },
             objects: Vec::new(),
-            staging_root: "cl-renders".to_owned(),
+            staging_root: "rl-renders".to_owned(),
             remote_worker_count: 0,
             fast_job: BgTask::default(),
             remote_job: BgTask::default(),
@@ -558,7 +558,7 @@ impl Gui {
                 let staging_root = cfg
                     .as_ref()
                     .map(|c| c.remote_staging_root.clone())
-                    .unwrap_or_else(|| "cl-renders".to_owned());
+                    .unwrap_or_else(|| "rl-renders".to_owned());
                 let peers: Vec<dashboard::Peer> = cfg
                     .as_ref()
                     .map(|c| {
@@ -625,7 +625,7 @@ impl Gui {
                         recent: Vec::new(),
                     },
                     Vec::new(),
-                    "cl-renders".to_owned(),
+                    "rl-renders".to_owned(),
                     0,
                     Vec::new(),
                     Some("Local pool check interrupted".to_owned()),
@@ -2350,7 +2350,7 @@ fn collect_rendered_objects(
     }
 
     // Bounded scan of local `~/<staging_root>/` job output folders (for worker hosts
-    //    like Windows room-pc where renders live in `~/cl-renders/<job>/runs/*/out`).
+    //    like Windows room-pc where renders live in `~/rl-renders/<job>/runs/*/out`).
     if let Some(home) = crate::pool::home_dir() {
         let root = home.join(staging_root);
         scan_staging_root_objects(&root, local_name, &mut seen, &mut objects);

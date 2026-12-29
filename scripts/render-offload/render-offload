@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Two-machine render & compute offload orchestrator over Computer Link.
+"""Two-machine render & compute offload orchestrator over Tailscale and OpenSSH.
 
 Pool (configured in ~/.config/render-offload/workers.json):
   - ubuntu  (local Linux workstation)
-  - room-pc (remote Windows worker via Computer Link)
+  - room-pc (remote Windows worker via SSH)
 
 Respects the `excluded` device list in workers.json.
 Supports Blender Cycles OptiX/Workbench/Eevee, Bob, FFmpeg NVENC, ImageMagick,
-Rubicon 3D renderer, gltfpack/gltf-transform, scientific Python sweeps
+gltfpack/gltf-transform, scientific Python sweeps
 (pre-warmed py-sci venv or uv --with), Cargo/Node/C++ builds, detached async
 jobs (submit/jobs/wait/logs/cancel), and telemetry history.
 """
@@ -18,7 +18,8 @@ import argparse
 import concurrent.futures
 import contextlib
 import fcntl
-import hashlib
+import fnmatch
+import io
 import json
 import os
 import queue
@@ -28,6 +29,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -45,7 +47,6 @@ HISTORY_LOG = HOME / ".local" / "share" / "render-offload" / "history.jsonl"
 ACTIVE_JOBS_DIR = HOME / ".local" / "share" / "Alterra" / "active-jobs"
 ROOM_PC_MOUNT_LOCAL = Path(os.environ.get("RENDER_OFFLOAD_MOUNT") or "/mnt/room-pc")
 WORKER_SCRIPT_LOCAL = HOME / ".local" / "share" / "render-offload" / "render-worker.py"
-RUBICON_SRC_LOCAL = Path(os.environ.get("RENDER_OFFLOAD_RUBICON_DIR") or (HOME / "Documents" / "GitHub" / "Rubicon"))
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -158,11 +159,204 @@ def check_target_allowed(cfg: dict, target: str) -> None:
         raise SystemExit(f"Unknown target `{target}`. Choose one of: {valid}")
 
 
-def cl_bin() -> str:
-    found = shutil.which("cl") or str(HOME / ".local" / "bin" / "cl")
-    if not Path(found).exists():
-        raise SystemExit("Computer Link (`cl`) not found on PATH")
+_TS_ADDR_CACHE: tuple[float, dict[str, str]] | None = None
+
+
+def ssh_bin() -> str:
+    found = os.environ.get("RENDER_LINK_SSH_BIN") or shutil.which("ssh")
+    if not found:
+        raise SystemExit("OpenSSH (`ssh`) not found on PATH")
     return found
+
+
+def tailscale_bin() -> str | None:
+    override = os.environ.get("RENDER_LINK_TAILSCALE_BIN")
+    if override and Path(override).is_file():
+        return override
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for cand in (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/usr/bin/tailscale",
+    ):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def resolve_ssh_target(device: str, via: str = "auto") -> str:
+    global _TS_ADDR_CACHE
+    dev = device.strip()
+    if via == "lan":
+        return dev
+    key = dev.split(".")[0].lower()
+    now = time.monotonic()
+    if _TS_ADDR_CACHE is None or now - _TS_ADDR_CACHE[0] > 60.0:
+        devs = tailscale_devices_map()
+        addrs = {k: str(v["address"]) for k, v in devs.items() if v.get("address")}
+        _TS_ADDR_CACHE = (now, addrs)
+    return _TS_ADDR_CACHE[1].get(key, dev)
+
+
+def ssh_argv(device: str, remote_cmd: str, *, via: str = "auto") -> list[str]:
+    dest = resolve_ssh_target(device, via=via)
+    return [
+        ssh_bin(),
+        "-T",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=8",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=3",
+        "-oStrictHostKeyChecking=accept-new",
+        "--",
+        dest,
+        remote_cmd,
+    ]
+
+
+def _win_rel(rel: str) -> str:
+    cleaned = rel.strip().replace("/", "\\").strip("\\")
+    if not cleaned or ".." in cleaned.split("\\"):
+        raise ValueError(f"Invalid remote relative path: {rel}")
+    return cleaned
+
+
+def _is_excluded(rel_posix: str, excludes: list[str]) -> bool:
+    for raw in excludes:
+        pat = raw.strip().strip("/")
+        if not pat:
+            continue
+        if "/" in pat:
+            if fnmatch.fnmatch(rel_posix, pat):
+                return True
+        elif any(fnmatch.fnmatch(seg, pat) for seg in rel_posix.split("/")):
+            return True
+    return False
+
+
+def ssh_send_files(device: str, files: list[Path], remote_rel: str, *, via: str = "auto") -> None:
+    if not files:
+        return
+    win_rel = _win_rel(remote_rel)
+    dir_win = rf"%USERPROFILE%\{win_rel}"
+    extract_cmd = rf'cmd /c "if not exist "{dir_win}" mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+    proc = subprocess.Popen(
+        ssh_argv(device, extract_cmd, via=via),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+            for f in files:
+                tf.add(str(f), arcname=f.name, recursive=False)
+    finally:
+        proc.stdin.close()
+    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, ["ssh", "send", device, remote_rel], stderr=err)
+
+
+def ssh_sync_push(
+    device: str,
+    local_dir: Path,
+    remote_rel: str,
+    *,
+    excludes: list[str] | None = None,
+    delete: bool = False,
+    fresh_mtime: bool = False,
+    via: str = "auto",
+) -> None:
+    win_rel = _win_rel(remote_rel)
+    dir_win = rf"%USERPROFILE%\{win_rel}"
+    if delete:
+        extract_cmd = rf'cmd /c "if exist "{dir_win}" rmdir /s /q "{dir_win}" & mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+    else:
+        extract_cmd = rf'cmd /c "if not exist "{dir_win}" mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+    pats = excludes or []
+    now_s = int(time.time())
+    proc = subprocess.Popen(
+        ssh_argv(device, extract_cmd, via=via),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+            for root, dirs, filenames in os.walk(local_dir):
+                rel_root = Path(root).relative_to(local_dir)
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if not _is_excluded((rel_root / d).as_posix(), pats)
+                )
+                for fn in sorted(filenames):
+                    rel = (rel_root / fn).as_posix()
+                    if _is_excluded(rel, pats):
+                        continue
+                    full = Path(root) / fn
+                    if full.is_symlink() or not full.is_file():
+                        continue
+                    info = tf.gettarinfo(str(full), arcname=rel)
+                    if fresh_mtime:
+                        info.mtime = now_s
+                    with full.open("rb") as fh:
+                        tf.addfile(info, fh)
+    finally:
+        proc.stdin.close()
+    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, ["ssh", "sync-push", device, remote_rel], stderr=err)
+
+
+def ssh_sync_pull(
+    device: str,
+    remote_rel: str,
+    local_dir: Path,
+    *,
+    check: bool = True,
+    via: str = "auto",
+) -> int:
+    win_rel = _win_rel(remote_rel)
+    dir_win = rf"%USERPROFILE%\{win_rel}"
+    pack_cmd = rf'cmd /c "if exist "{dir_win}" tar -cf - -C "{dir_win}" ."'
+    proc = subprocess.Popen(
+        ssh_argv(device, pack_cmd, via=via),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    local_dir.mkdir(parents=True, exist_ok=True)
+    raw_tar = proc.stdout.read()
+    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        if check:
+            raise subprocess.CalledProcessError(rc, ["ssh", "sync-pull", device, remote_rel], stderr=err)
+        return rc
+    if raw_tar:
+        root_resolved = local_dir.resolve()
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+            for member in tf.getmembers():
+                dest = (local_dir / member.name).resolve()
+                if dest != root_resolved and root_resolved not in dest.parents:
+                    raise ValueError(f"Unsafe tar path from remote: {member.name}")
+                if member.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f is not None:
+                        with src_f, dest.open("wb") as out_f:
+                            shutil.copyfileobj(src_f, out_f)
+    return 0
 
 
 def run_cmd(
@@ -207,16 +401,16 @@ def load_cache_doc() -> dict:
         fcntl.flock(lfh, fcntl.LOCK_SH)
         try:
             if not REMOTE_JOBS_CACHE.is_file():
-                return {"jobs": [], "rubicon_hash": None}
+                return {"jobs": []}
             raw = json.loads(REMOTE_JOBS_CACHE.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                return {"jobs": raw, "rubicon_hash": None}
+                return {"jobs": raw}
             if isinstance(raw, dict):
                 raw.setdefault("jobs", [])
                 return raw
-            return {"jobs": [], "rubicon_hash": None}
+            return {"jobs": []}
         except Exception:
-            return {"jobs": [], "rubicon_hash": None}
+            return {"jobs": []}
         finally:
             fcntl.flock(lfh, fcntl.LOCK_UN)
 
@@ -226,7 +420,7 @@ def update_cache_doc(mutator) -> None:
     with REMOTE_JOBS_LOCK.open("a+b") as lfh:
         fcntl.flock(lfh, fcntl.LOCK_EX)
         try:
-            doc = {"jobs": [], "rubicon_hash": None}
+            doc = {"jobs": []}
             if REMOTE_JOBS_CACHE.is_file():
                 try:
                     raw = json.loads(REMOTE_JOBS_CACHE.read_text(encoding="utf-8"))
@@ -317,7 +511,7 @@ def parse_shared_dir(raw: str | None) -> tuple[Path, str] | None:
 
 @contextlib.contextmanager
 def local_job_lock(job_id: str | None, wait_sec: int):
-    """Serializes cl sync + exec + pull for the same --job name on this client."""
+    """Serializes sync + exec + pull for the same --job name on this client."""
     if not job_id:
         yield
         return
@@ -350,16 +544,32 @@ def local_job_lock(job_id: str | None, wait_sec: int):
             fh.close()
 
 
-def cl_devices_map() -> dict[str, dict]:
+def tailscale_devices_map() -> dict[str, dict]:
+    ts = tailscale_bin()
+    if not ts:
+        return {}
     try:
-        res = run_cmd([cl_bin(), "devices", "--json"], capture=True, check=True, timeout=15)
+        res = run_cmd([ts, "status", "--json"], capture=True, check=True, timeout=10)
         data = json.loads(res.stdout)
-        devices = data if isinstance(data, list) else data.get("devices", [])
+        peers = data.get("Peer") or {}
         out: dict[str, dict] = {}
-        for d in devices:
-            name = str(d.get("name", "")).split(".")[0].lower()
-            if name:
-                out[name] = d
+        for raw in peers.values():
+            if not isinstance(raw, dict):
+                continue
+            ips = raw.get("TailscaleIPs") or []
+            ipv4 = next((ip for ip in ips if isinstance(ip, str) and "." in ip), ips[0] if ips else None)
+            dns = str(raw.get("DNSName") or "").rstrip(".")
+            name = str(raw.get("HostName") or dns.split(".")[0] or ipv4 or "").split(".")[0].lower()
+            if not name:
+                continue
+            online = bool(raw.get("Online"))
+            out[name] = {
+                "name": name,
+                "address": ipv4,
+                "online": online,
+                "path": "direct" if (online and raw.get("CurAddr")) else ("tailscale" if online else "offline"),
+                "os": raw.get("OS") or "unknown",
+            }
         return out
     except Exception:
         return {}
@@ -381,7 +591,7 @@ def read_local_active_jobs() -> list[dict]:
 
 
 def local_generation() -> int | None:
-    # Same per-user admission record as cl pool and render-worker.py.
+    # Same per-user admission record as rl and render-worker.py.
     try:
         state = json.loads((ACTIVE_JOBS_DIR.parent / "pool-participation.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -396,7 +606,7 @@ def local_generation() -> int | None:
 
 
 def room_available(st: dict) -> bool:
-    return bool(st.get("online") and st.get("hosting") and not st.get("error") and st.get("pool_enabled", True))
+    return bool(st.get("online") and not st.get("error") and st.get("pool_enabled", True))
 
 
 def probe_local(cfg: dict) -> dict:
@@ -446,7 +656,6 @@ def probe_local(cfg: dict) -> dict:
         except Exception:
             pass
 
-    rubicon_entry = RUBICON_SRC_LOCAL / "src" / "model-render.ts"
     renderers = {
         "blender": shutil.which("blender"),
         "bob": shutil.which("bob"),
@@ -460,7 +669,6 @@ def probe_local(cfg: dict) -> dict:
         "node": shutil.which("node"),
         "python3": shutil.which("python3"),
         "uv": shutil.which("uv"),
-        "rubicon": str(rubicon_entry) if rubicon_entry.is_file() else None,
     }
     return {
         "name": "ubuntu",
@@ -488,7 +696,7 @@ def probe_local(cfg: dict) -> dict:
 def worker_json_call(device: str, worker_args: str, *, timeout: int = 30) -> dict:
     marker = "__WORKER_JSON_OK__"
     cmd = rf'py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" {worker_args} && echo {marker}'
-    res = run_cmd([cl_bin(), "run", device, cmd], capture=True, check=False, timeout=timeout)
+    res = run_cmd(ssh_argv(device, cmd), capture=True, check=False, timeout=timeout)
     raw_all = res.stdout.split(marker)[0].strip()
     start = raw_all.find("{")
     if res.returncode != 0:
@@ -510,20 +718,14 @@ def probe_remote(cfg: dict, name: str, devices: dict[str, dict]) -> dict:
     w = cfg["workers"][name]
     dev_name = w["device"]
     dev_info = devices.get(dev_name.lower(), {})
-    app = str(dev_info.get("computer_link") or dev_info.get("app") or "")
-    hosting = app.startswith("hosting")
-    path_label = str(dev_info.get("path") or "unknown")
-    online = bool(dev_info.get("online")) if "online" in dev_info else (
-        path_label != "offline" and bool(dev_info.get("address"))
-    )
+    path_label = str(dev_info.get("path") or "ssh")
+    online = bool(dev_info.get("online", True))
     base = {
         "name": name,
         "device": dev_name,
         "os": w.get("os", "windows"),
         "online": online,
-        "hosting": hosting,
         "path": path_label,
-        "app": app or "-",
         "weight": w.get("weight", 0.73),
         "busy": None,
         "gpu": None,
@@ -542,7 +744,7 @@ def probe_remote(cfg: dict, name: str, devices: dict[str, dict]) -> dict:
 
 
 def gather_status(cfg: dict) -> dict[str, dict]:
-    devices = cl_devices_map()
+    devices = tailscale_devices_map()
     results: dict[str, dict] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_local = pool.submit(probe_local, cfg)
@@ -646,10 +848,6 @@ def pick_worker(
             raise SystemExit(f"Target `{requested}` is out of the compute pool.")
         if not st.get("online"):
             raise SystemExit(f"Target `{requested}` is offline.")
-        if requested != "ubuntu" and not st.get("hosting"):
-            raise SystemExit(
-                f"Target `{requested}` is not hosting Computer Link (needed for file sync)."
-            )
         return requested
 
     def eligible(st: dict) -> tuple[bool, str]:
@@ -657,8 +855,6 @@ def pick_worker(
             return False, "out of pool"
         if not st.get("online"):
             return False, "offline"
-        if st["name"] != "ubuntu" and not st.get("hosting"):
-            return False, "not hosting"
         if st.get("error"):
             return False, f"worker error: {st['error']}"
         if required_renderer and not (st.get("renderers") or {}).get(required_renderer):
@@ -745,98 +941,7 @@ def resolve_target(
 def ensure_remote_worker(device: str, via: str) -> None:
     if not WORKER_SCRIPT_LOCAL.is_file():
         raise SystemExit(f"Missing local worker template: {WORKER_SCRIPT_LOCAL}")
-    run_cmd(
-        [
-            cl_bin(),
-            "send",
-            device,
-            str(WORKER_SCRIPT_LOCAL),
-            "--to",
-            ".local/bin",
-            "--replace",
-            "--via",
-            via,
-        ],
-        capture=True,
-        check=True,
-    )
-
-
-RUBICON_STANDALONE_FILES = (
-    "package.json",
-    "src/model-render.ts",
-    "src/model-meta.ts",
-    "src/ffmpeg.ts",
-    "src/encoders.ts",
-    "src/idle.ts",
-    "src/config.ts",
-    "web/model-3d.js",
-    "web/model-prewarm.html",
-    "web/model-prewarm.js",
-)
-
-
-def compute_rubicon_fingerprint() -> str:
-    h = hashlib.sha256()
-    for rel in RUBICON_STANDALONE_FILES:
-        p = RUBICON_SRC_LOCAL / rel
-        if p.is_file():
-            st = p.stat()
-            h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}\n".encode())
-    vendor = RUBICON_SRC_LOCAL / "web" / "vendor"
-    if vendor.is_dir():
-        for f in sorted(vendor.rglob("*")):
-            if f.is_file():
-                st = f.stat()
-                h.update(f"{f.relative_to(RUBICON_SRC_LOCAL)}:{st.st_size}:{int(st.st_mtime)}\n".encode())
-    return h.hexdigest()[:16]
-
-
-def ensure_remote_rubicon(device: str, via: str, *, force: bool = False) -> None:
-    """Sync ONLY Rubicon's standalone 3D renderer code (never private library data)."""
-    if not (RUBICON_SRC_LOCAL / "src" / "model-render.ts").is_file():
-        raise SystemExit(f"Rubicon model-render.ts not found under {RUBICON_SRC_LOCAL}")
-
-    fp = compute_rubicon_fingerprint()
-    if not force and load_cache_doc().get("rubicon_hash") == fp:
-        return
-
-    stage = Path(tempfile.mkdtemp(prefix="rubicon-runtime-"))
-    try:
-        (stage / "src").mkdir(parents=True, exist_ok=True)
-        (stage / "web").mkdir(parents=True, exist_ok=True)
-        for rel in RUBICON_STANDALONE_FILES:
-            src = RUBICON_SRC_LOCAL / rel
-            if src.is_file():
-                dst = stage / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-        vendor_src = RUBICON_SRC_LOCAL / "web" / "vendor"
-        if vendor_src.is_dir():
-            shutil.copytree(vendor_src, stage / "web" / "vendor")
-
-        run_cmd(
-            [cl_bin(), "run", device, r'if not exist "%USERPROFILE%\cl-renders" mkdir "%USERPROFILE%\cl-renders" && echo OK'],
-            capture=True,
-            check=True,
-        )
-        run_cmd(
-            [
-                cl_bin(),
-                "sync",
-                device,
-                str(stage),
-                "cl-renders/rubicon-runtime",
-                "--delete",
-                "--via",
-                via,
-            ],
-            capture=True,
-            check=True,
-        )
-        update_cache_doc(lambda doc: doc.__setitem__("rubicon_hash", fp))
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+    ssh_send_files(device, [WORKER_SCRIPT_LOCAL], ".local/bin", via=via)
 
 
 def effective_excludes(custom: list[str], no_defaults: bool) -> list[str]:
@@ -930,7 +1035,6 @@ def run_on_ubuntu(
             "work": str(work_dir),
             "shared": shared_path_str,
             "mount": str(ROOM_PC_MOUNT_LOCAL),
-            "rubicon": str(RUBICON_SRC_LOCAL),
             "python": shutil.which("python3") or sys.executable,
             "blender": shutil.which("blender") or "blender",
             "bob": shutil.which("bob") or "bob",
@@ -955,7 +1059,6 @@ def run_on_ubuntu(
         env["RENDER_WORK"] = str(work_dir)
         env["RENDER_SHARED"] = shared_path_str
         env["RENDER_MOUNT"] = str(ROOM_PC_MOUNT_LOCAL)
-        env["RENDER_RUBICON"] = str(RUBICON_SRC_LOCAL)
         env.update({k: expand(v) for k, v in env_extra.items()})
 
         with lock_path.open("a+b") as fh:
@@ -1089,7 +1192,7 @@ def stage_on_room_pc(
         validate_job_name(seed_from)
     w = cfg["workers"]["room-pc"]
     device = w["device"]
-    staging_root = w.get("staging_root", "cl-renders")
+    staging_root = w.get("staging_root", "rl-renders")
     ephemeral = job_name is None
     job_id = job_name or f"job-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     run_id = f"{job_id}-{uuid.uuid4().hex[:6]}"
@@ -1131,7 +1234,7 @@ def stage_on_room_pc(
             shared_win = rf"%USERPROFILE%\{staging_root}\_shared\{shared_name}"
             parts.append(rf'(if not exist "{shared_win}" mkdir "{shared_win}")')
         mkdir_cmd = " & ".join(parts) + " && echo __MKDIR_OK__"
-        run_cmd([cl_bin(), "run", "--via", via, device, mkdir_cmd], capture=True, check=True)
+        run_cmd(ssh_argv(device, mkdir_cmd, via=via), capture=True, check=True)
         if not ephemeral:
             add_remote_job_cache(cache_key)
 
@@ -1160,13 +1263,8 @@ def stage_on_room_pc(
             if shared_parsed is not None:
                 s_local, s_name = shared_parsed
                 s_rel = f"{staging_root}/_shared/{s_name}"
-                s_argv = [cl_bin(), "sync", device, str(s_local), s_rel, "--via", via]
-                if checksum:
-                    s_argv.append("--verify")
-                for pat in excludes or []:
-                    s_argv.extend(["--exclude", pat])
                 print(f"[render-offload] Syncing shared {s_local} -> {device}:~/{s_rel} (via {via})...", flush=True)
-                run_cmd(s_argv, check=True)
+                ssh_sync_push(device, s_local, s_rel, excludes=excludes, via=via)
 
             for d in sync_ins:
                 d = d.resolve()
@@ -1177,48 +1275,30 @@ def stage_on_room_pc(
                     if (len(sync_ins) == 1 and not files)
                     else f"{remote_in_rel}/{d.name}"
                 )
-                sync_argv = [cl_bin(), "sync", device, str(d), target_rel, "--via", via, "--fresh-mtime"]
-                if checksum:
-                    sync_argv.append("--verify")
-                if sync_delete and not staged_in_rel:
-                    sync_argv.append("--delete")
-                for pat in excludes or []:
-                    sync_argv.extend(["--exclude", pat])
                 print(f"[render-offload] Syncing {d} -> {device}:~/{target_rel} (via {via})...", flush=True)
-                res = run_cmd(sync_argv, check=False)
-                if res.returncode != 0 and "--fresh-mtime" in sync_argv:
-                    # Fallback if talking to an older `cl` binary before `--fresh-mtime`.
-                    sync_argv.remove("--fresh-mtime")
-                    run_cmd(sync_argv, check=True)
-                elif res.returncode != 0:
-                    raise subprocess.CalledProcessError(res.returncode, sync_argv)
+                ssh_sync_push(
+                    device,
+                    d,
+                    target_rel,
+                    excludes=excludes,
+                    delete=bool(sync_delete and not staged_in_rel),
+                    fresh_mtime=True,
+                    via=via,
+                )
 
             if files:
-                resolved_files = [str(f.resolve()) for f in files]
+                resolved_files = [f.resolve() for f in files]
                 print(
                     f"[render-offload] Sending {len(resolved_files)} file(s) -> {device}:~/{remote_in_rel} (via {via})...",
                     flush=True,
                 )
-                run_cmd(
-                    [
-                        cl_bin(),
-                        "send",
-                        device,
-                        *resolved_files,
-                        "--to",
-                        remote_in_rel,
-                        "--replace",
-                        "--via",
-                        via,
-                    ],
-                    check=True,
-                )
+                ssh_send_files(device, resolved_files, remote_in_rel, via=via)
 
         spec = {
             "job_name": job_id,
             "submitted_by": socket.gethostname().split(".")[0],
             "run_id": run_id,
-            "owner": os.environ.get("CL_JOB_OWNER") or os.environ.get("T3_THREAD_TITLE") or os.environ.get("USER") or "render-offload",
+            "owner": os.environ.get("RL_JOB_OWNER") or os.environ.get("T3_THREAD_TITLE") or os.environ.get("USER") or "render-offload",
             "kind": infer_kind_from_argv(argv, kind),
             "argv": argv,
             "cwd": cwd or "{work}",
@@ -1244,21 +1324,7 @@ def stage_on_room_pc(
         try:
             spec_path = tmp_spec / spec_filename
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-            run_cmd(
-                [
-                    cl_bin(),
-                    "send",
-                    device,
-                    str(spec_path),
-                    "--to",
-                    remote_job_rel,
-                    "--replace",
-                    "--via",
-                    via,
-                ],
-                capture=True,
-                check=True,
-            )
+            ssh_send_files(device, [spec_path], remote_job_rel, via=via)
         finally:
             shutil.rmtree(tmp_spec, ignore_errors=True)
 
@@ -1366,7 +1432,7 @@ def run_on_room_pc(
         rc = 130
         try:
             proc = subprocess.Popen(
-                [cl_bin(), "run", "--via", via, device, exec_cmd],
+                ssh_argv(device, exec_cmd, via=via),
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
@@ -1415,19 +1481,7 @@ def run_on_room_pc(
             )
             pull_ctx = pull_lock if pull_lock is not None else contextlib.nullcontext()
             with pull_ctx:
-                run_cmd(
-                    [
-                        cl_bin(),
-                        "sync",
-                        device,
-                        str(out_dir),
-                        remote_out_rel,
-                        "--pull",
-                        "--via",
-                        via,
-                    ],
-                    check=(rc == 0),
-                )
+                ssh_sync_pull(device, remote_out_rel, out_dir, check=(rc == 0), via=via)
             pull_s = time.monotonic() - t2
             wait_note = f", wait {lock_wait_s:.1f}s" if lock_wait_s >= 0.5 else ""
             if rc == 0:
@@ -1442,7 +1496,7 @@ def run_on_room_pc(
                 )
             if out_subdir:
                 out_sub_win = rf"{staged['remote_job_win']}\{out_subdir.replace('/', chr(92))}"
-                run_cmd([cl_bin(), "run", "--via", via, device, rf'rmdir /s /q "{out_sub_win}" 2>nul & echo OK'], capture=True, check=False)
+                run_cmd(ssh_argv(device, rf'rmdir /s /q "{out_sub_win}" 2>nul & echo OK', via=via), capture=True, check=False)
         elif rc != 130:
             print(
                 f"[render-offload] Remote exit={rc} on {device} ({render_s:.1f}s)",
@@ -1451,7 +1505,7 @@ def run_on_room_pc(
 
         if staged["ephemeral"] and not keep_remote and rc != 130:
             clean_cmd = rf'rmdir /s /q "{staged["remote_job_win"]}" 2>nul & echo __CLEANED__'
-            run_cmd([cl_bin(), "run", "--via", via, device, clean_cmd], capture=True, check=False)
+            run_cmd(ssh_argv(device, clean_cmd, via=via), capture=True, check=False)
 
         append_history(
             {
@@ -1721,7 +1775,7 @@ def cmd_jobs(args: argparse.Namespace, cfg: dict) -> int:
 
 def cmd_wait(args: argparse.Namespace, cfg: dict) -> int:
     device = cfg["workers"]["room-pc"]["device"]
-    staging_root = cfg["workers"]["room-pc"].get("staging_root", "cl-renders")
+    staging_root = cfg["workers"]["room-pc"].get("staging_root", "rl-renders")
     deadline = time.monotonic() + args.timeout
     last_status = None
     while True:
@@ -1743,10 +1797,7 @@ def cmd_wait(args: argparse.Namespace, cfg: dict) -> int:
                 out_rel = str(st.get("out_rel") or "out").strip("/")
                 remote_out_rel = f"{staging_root}/{job_name}/{out_rel}"
                 print(f"[render-offload] Pulling {device}:~/{remote_out_rel} -> {out_dir}...", flush=True)
-                run_cmd(
-                    [cl_bin(), "sync", device, str(out_dir), remote_out_rel, "--pull", "--via", args.via],
-                    check=(rc == 0),
-                )
+                ssh_sync_pull(device, remote_out_rel, out_dir, check=(rc == 0), via=args.via)
             if args.json:
                 print(json.dumps(st, indent=2))
             return rc
@@ -1758,7 +1809,7 @@ def cmd_wait(args: argparse.Namespace, cfg: dict) -> int:
 def cmd_logs(args: argparse.Namespace, cfg: dict) -> int:
     device = cfg["workers"]["room-pc"]["device"]
     cmd = rf'py -3 -X utf8 "%USERPROFILE%\.local\bin\render-worker.py" logs "{args.run_id}" --tail {args.tail} && echo __LOGS_OK__'
-    res = run_cmd([cl_bin(), "run", device, cmd], capture=True, check=False, timeout=20)
+    res = run_cmd(ssh_argv(device, cmd), capture=True, check=False, timeout=20)
     raw = res.stdout.split("__LOGS_OK__")[0]
     if raw:
         sys.stdout.write(raw)
@@ -1975,103 +2026,6 @@ def cmd_bob(args: argparse.Namespace, cfg: dict) -> int:
         lock_mode="cpu",
         kind="bob",
     )
-
-
-def cmd_rubicon(args: argparse.Namespace, cfg: dict) -> int:
-    check_target_allowed(cfg, args.target)
-    validate_job_name(args.job)
-    model = Path(args.model).resolve()
-    if not model.is_file():
-        raise SystemExit(f"Model file not found: {model}")
-
-    target = resolve_target(
-        cfg,
-        requested=args.target,
-        min_free_mib=1024,
-        min_vram_mib=0,
-        required_renderer="node",
-    )
-    if target == "room-pc":
-        ensure_remote_rubicon(cfg["workers"]["room-pc"]["device"], args.via, force=args.refresh_rubicon)
-
-    runner_dir = Path(tempfile.mkdtemp(prefix="rubicon-runner-"))
-    try:
-        runner_js = runner_dir / "_rubicon_run.mjs"
-        opts: dict = {
-            "mode": "turntable" if args.turntable else "views",
-            "modelName": model.name,
-            "views": args.views.split(",") if args.views else ["iso", "front", "back", "left", "right"],
-            "contactSheet": bool(args.contact_sheet),
-            "width": args.width,
-            "height": args.height,
-            "size": args.size,
-            "frames": args.frames,
-        }
-        runner_js.write_text(
-            "import path from 'node:path';\n"
-            "import { pathToFileURL } from 'node:url';\n"
-            f"const cfg = {json.dumps(opts)};\n"
-            "const rubiconRoot = process.env.RENDER_RUBICON;\n"
-            "const inDir = process.env.RENDER_IN;\n"
-            "const outDir = process.env.RENDER_OUT;\n"
-            "const mod = await import(pathToFileURL(path.join(rubiconRoot, 'src', 'model-render.ts')).href);\n"
-            "const modelPath = path.join(inDir, cfg.modelName);\n"
-            "if (cfg.mode === 'turntable') {\n"
-            "  const res = await mod.renderModelTurntable({\n"
-            "    file: modelPath,\n"
-            "    outputPath: path.join(outDir, 'turntable.mp4'),\n"
-            "    size: cfg.size,\n"
-            "    frames: cfg.frames,\n"
-            "  });\n"
-            "  console.log(JSON.stringify(res, null, 2));\n"
-            "} else {\n"
-            "  const res = await mod.renderModelFile({\n"
-            "    file: modelPath,\n"
-            "    outputDir: outDir,\n"
-            "    views: cfg.views,\n"
-            "    contactSheet: cfg.contactSheet,\n"
-            "    width: cfg.width,\n"
-            "    height: cfg.height,\n"
-            "  });\n"
-            "  console.log(JSON.stringify({ file: res.file, images: res.images.map(i => i.path), sheet: res.sheet?.path }, null, 2));\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        files = [model, runner_js]
-        argv = ["node", "{in}/_rubicon_run.mjs"]
-        if target == "ubuntu":
-            return run_on_ubuntu(
-                cfg,
-                argv=argv,
-                sync_ins=[],
-                files=files,
-                out_dir=args.out,
-                cwd=None,
-                env_extra={},
-                wait_sec=args.wait,
-                min_free_mib=1024,
-                min_disk_mib=512,
-                job_name=args.job,
-                kind="render",
-            )
-        return run_on_room_pc(
-            cfg,
-            argv=argv,
-            sync_ins=[],
-            files=files,
-            out_dir=args.out,
-            job_name=args.job,
-            via=args.via,
-            cwd=None,
-            env_extra={},
-            wait_sec=args.wait,
-            min_free_mib=1024,
-            min_disk_mib=512,
-            keep_remote=args.keep_remote,
-            kind="render",
-        )
-    finally:
-        shutil.rmtree(runner_dir, ignore_errors=True)
 
 
 def cmd_encode(args: argparse.Namespace, cfg: dict) -> int:
@@ -2438,8 +2392,8 @@ def cmd_map(args: argparse.Namespace, cfg: dict) -> int:
 
     if ephemeral_job and room_workers > 0 and not args.keep_remote:
         w = cfg["workers"]["room-pc"]
-        rwin = rf"%USERPROFILE%\{w.get('staging_root', 'cl-renders')}\{stable_job}"
-        run_cmd([cl_bin(), "run", "--via", args.via, w["device"], rf'rmdir /s /q "{rwin}" 2>nul & echo OK'], capture=True, check=False)
+        rwin = rf"%USERPROFILE%\{w.get('staging_root', 'rl-renders')}\{stable_job}"
+        run_cmd(ssh_argv(w["device"], rf'rmdir /s /q "{rwin}" 2>nul & echo OK', via=args.via), capture=True, check=False)
 
     wall = time.monotonic() - t_wall0
     print(
@@ -2606,7 +2560,7 @@ def cmd_deploy_worker(args: argparse.Namespace, cfg: dict) -> int:
             )
     if args.rollback:
         res = run_cmd(
-            [cl_bin(), "run", "--via", args.via, device, rf'copy /Y "{worker_win}.bak" "{worker_win}" && echo __ROLLBACK_OK__'],
+            ssh_argv(device, rf'copy /Y "{worker_win}.bak" "{worker_win}" && echo __ROLLBACK_OK__', via=args.via),
             capture=True,
             check=False,
         )
@@ -2615,15 +2569,12 @@ def cmd_deploy_worker(args: argparse.Namespace, cfg: dict) -> int:
         print(f"Restored {device}:~/.local/bin/render-worker.py from render-worker.py.bak")
         return 0
     run_cmd(
-        [cl_bin(), "run", "--via", args.via, device, rf'if exist "{worker_win}" copy /Y "{worker_win}" "{worker_win}.bak"'],
+        ssh_argv(device, rf'if exist "{worker_win}" copy /Y "{worker_win}" "{worker_win}.bak"', via=args.via),
         capture=True,
         check=False,
     )
     ensure_remote_worker(device, args.via)
     print(f"Deployed {WORKER_SCRIPT_LOCAL} -> {device}:~/.local/bin/render-worker.py (previous copy kept as render-worker.py.bak)")
-    if args.with_rubicon:
-        ensure_remote_rubicon(device, args.via, force=True)
-        print(f"Synced Rubicon standalone renderer -> {device}:~/cl-renders/rubicon-runtime")
     return 0
 
 
@@ -2652,14 +2603,14 @@ def cmd_prune(args: argparse.Namespace, cfg: dict) -> int:
         print(f"[render-offload] Prune skipped: {data.get('reason')}")
         return 0
     if not data.get("dry_run") and data.get("removed"):
-        staging_root = cfg["workers"]["room-pc"].get("staging_root", "cl-renders")
+        staging_root = cfg["workers"]["room-pc"].get("staging_root", "rl-renders")
         discard_remote_jobs_cache([f"{device}:{staging_root}/{r['job']}" for r in data["removed"]])
     prefix = "[DRY RUN] " if data.get("dry_run") else ""
     removed = data.get("removed", [])
     kept = data.get("kept", [])
     cap_note = f", max {data['max_gb']} GB" if data.get("max_gb") else ""
     print(
-        f"{prefix}room-pc:~/cl-renders prune (>{data.get('older_than_hours')}h{cap_note}): "
+        f"{prefix}room-pc:~/rl-renders prune (>{data.get('older_than_hours')}h{cap_note}): "
         f"{len(removed)} removed ({data.get('reclaimed_mb', 0)} MB), {len(kept)} kept"
     )
     for r in removed:
@@ -2752,15 +2703,15 @@ def add_common_sync_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
     p.add_argument("--sync-in", type=Path, action="append", default=[], help="Local directory to sync into {in}")
     p.add_argument("--file", type=Path, action="append", default=[], help="Local file to copy into {in}")
-    p.add_argument("--exclude", action="append", default=[], help="Additional cl sync --exclude pattern (repeatable)")
+    p.add_argument("--exclude", action="append", default=[], help="Additional sync exclude pattern (repeatable)")
     p.add_argument("--no-default-excludes", action="store_true", help="Disable default excludes (.git, __pycache__, node_modules, target, .venv)")
-    p.add_argument("--sync-delete", action="store_true", help="Pass --delete on --sync-in so deleted local files are removed remotely")
+    p.add_argument("--sync-delete", action="store_true", help="Remove stale remote files when syncing --sync-in")
     p.add_argument("--checksum", action="store_true", help="Hash-verify synced inputs with SHA-256 so same-size/same-mtime edits are never missed")
     p.add_argument("--job", default=None, help="Stable job name [A-Za-z0-9._-] on room-pc for fast incremental re-syncs")
     p.add_argument("--kind", default=None, help="Workload kind (bob, rig, motion, mesh, render, bake, unreal-build, "
                    "unreal-headless, unreal, voice, llm, audio, encode, build, test, compute, media)")
-    p.add_argument("--seed-from", default=None, help="When creating a new --job, copy existing room-pc:~/cl-renders/<SEED>/in first so cl sync only uploads deltas")
-    p.add_argument("--shared-dir", default=None, help="Shared read-only local dir synced once to room-pc:~/cl-renders/_shared/<name> (available as {shared} / $RENDER_SHARED; syntax: PATH or PATH:NAME)")
+    p.add_argument("--seed-from", default=None, help="When creating a new --job, copy existing room-pc:~/rl-renders/<SEED>/in first")
+    p.add_argument("--shared-dir", default=None, help="Shared read-only local dir synced once to room-pc:~/rl-renders/_shared/<name> (available as {shared} / $RENDER_SHARED; syntax: PATH or PATH:NAME)")
     p.add_argument("--cwd", default=None, help="Working directory (supports {in}, {out}, {work}, {shared})")
     p.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE environment variable")
     p.add_argument("--py-env", default=None, choices=["sci"], help="Use pre-warmed Python venv on room-pc (sci = numpy/scipy/trimesh/python-fcl/pillow)")
@@ -2784,9 +2735,8 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="Inspect GPU, RAM, disk, locks, active jobs, and toolchains.")
     st.add_argument("--json", action="store_true")
 
-    dp = sub.add_parser("deploy-worker", help="Deploy/update render-worker.py (and optional Rubicon runtime) on room-pc.")
+    dp = sub.add_parser("deploy-worker", help="Deploy/update render-worker.py on room-pc.")
     dp.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
-    dp.add_argument("--with-rubicon", action="store_true")
     dp.add_argument("--force", action="store_true", help="Deploy even while jobs are running or queued")
     dp.add_argument("--rollback", action="store_true", help="Put back the worker that the last deploy replaced")
 
@@ -2874,23 +2824,6 @@ def build_parser() -> argparse.ArgumentParser:
     bo.add_argument("--wait", type=int, default=120)
     bo.add_argument("--keep-remote", action="store_true")
 
-    ru = sub.add_parser("rubicon", help="Run Rubicon 3D model snapshot/contact-sheet/turntable.")
-    ru.add_argument("model")
-    ru.add_argument("--out", type=Path, required=True)
-    ru.add_argument("--views", default="iso,front,back,left,right")
-    ru.add_argument("--contact-sheet", action="store_true")
-    ru.add_argument("--turntable", action="store_true")
-    ru.add_argument("--width", type=int, default=1024)
-    ru.add_argument("--height", type=int, default=1024)
-    ru.add_argument("--size", type=int, default=720)
-    ru.add_argument("--frames", type=int, default=48)
-    ru.add_argument("--refresh-rubicon", action="store_true", help="Force re-syncing Rubicon runtime even when unchanged")
-    ru.add_argument("--target", default="auto")
-    ru.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
-    ru.add_argument("--job", default=None)
-    ru.add_argument("--wait", type=int, default=120)
-    ru.add_argument("--keep-remote", action="store_true")
-
     en = sub.add_parser("encode", help="Encode image sequence or video with Blackwell RTX 5060 Ti NVENC.")
     en.add_argument("source", help="Input video file or directory of PNG frames")
     en.add_argument("--out", type=Path, required=True)
@@ -2940,7 +2873,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--keep-remote", action="store_true")
     add_common_sync_args(mp)
 
-    pr = sub.add_parser("prune", help="Remove stale staged job folders on room-pc:~/cl-renders (live-safe: skips in-use jobs).")
+    pr = sub.add_parser("prune", help="Remove stale staged job folders on room-pc:~/rl-renders (live-safe: skips in-use jobs).")
     pr.add_argument("--older-than", type=float, default=24.0)
     pr.add_argument("--max-gb", type=float, default=None, help="Also evict oldest idle job folders until total size is under this GB cap")
     pr.add_argument("--dry-run", action="store_true")
@@ -2987,7 +2920,6 @@ def main() -> int:
         "cancel": cmd_cancel,
         "blender": cmd_blender,
         "bob": cmd_bob,
-        "rubicon": cmd_rubicon,
         "encode": cmd_encode,
         "build": cmd_build,
         "batch": cmd_batch,

@@ -1,4 +1,4 @@
-//! Local + remote task execution and dynamic work-stealing `cl map` engine.
+//! Local + remote task execution and dynamic work-stealing `rl map` engine.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 use super::guard::{self, JobResources, LocalLane, WaitingGuard, WaitingReservation};
 use super::workloads::{infer_kind, is_unreal_job};
 use super::{
-    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_for, hide_window, home_dir,
-    local_memory_mib, participation,
+    LockMode, PoolConfig, WorkerConfig, gather_for, hide_window, home_dir, local_memory_mib,
+    participation,
 };
 use crate::util::Route;
 
@@ -588,6 +588,7 @@ pub(super) fn missing_program_error(prog: &str, cwd: &Path) -> Option<String> {
             .ok()
             .filter(|_| cfg!(windows))
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|paths| std::env::split_paths(&paths).collect())
             .unwrap_or_default();
@@ -664,7 +665,7 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
 }
 
 pub const BLENDER_POOLING_DISABLED_MSG: &str = "Blender jobs cannot be pooled or fanned out across machines; \
-delegate a single Blender job with `cl pool run` / `cl pool submit` (or MCP `pool_run` / `pool_submit`) instead.";
+delegate a single Blender job with `rl run` / `rl submit` (or MCP `pool_run` / `pool_submit`) instead.";
 
 fn is_blender_token(raw: &str) -> bool {
     let trimmed =
@@ -1203,7 +1204,7 @@ async fn run_local_task(
     .await?;
 
     let work_tmp = tempfile::Builder::new()
-        .prefix("cl-pool-local-")
+        .prefix("rl-pool-local-")
         .tempdir()
         .context("could not create local work directory")?;
     let work_dir = work_tmp.path().to_path_buf();
@@ -1287,8 +1288,8 @@ async fn run_local_task(
         .env("RENDER_WORK", &work_dir)
         .env("RENDER_SHARED", &shared_str)
         .env("RENDER_MOUNT", &mount_str)
-        .env("CL_POOL_NODE", "local")
-        .env("CL_JOB_OWNER", &res.owner)
+        .env("RL_POOL_NODE", "local")
+        .env("RL_JOB_OWNER", &res.owner)
         .env("MPLBACKEND", "Agg")
         .env("QT_QPA_PLATFORM", "offscreen")
         .env("NO_AT_BRIDGE", "1")
@@ -1490,9 +1491,8 @@ pub(super) async fn stage_remote_inputs(
     run_id: &str,
     direct: bool,
 ) -> Result<StagePlan> {
-    let cl = current_exe_or_cl();
     let root = &cfg.remote_staging_root;
-    let via = opts.via.as_arg();
+    let via = opts.via;
     let remote_job_rel = format!("{root}/{job_id}");
     let shared_name = shared_name_from_arg(opts.shared_dir.as_deref());
 
@@ -1514,15 +1514,9 @@ pub(super) async fn stage_remote_inputs(
         } else {
             format!("python3 ~/.local/bin/render-worker.py {prep_args}")
         };
-        let mut cmd = Command::new(&cl);
-        hide_window(&mut cmd);
-        if let Ok(Ok(out)) = tokio::time::timeout(
-            Duration::from_secs(25),
-            cmd.args(["run", "--via", via, &worker.device, &prep_cmd])
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await
+        let mut cmd = crate::transport::ssh_command(worker, via, &prep_cmd).await;
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(Duration::from_secs(25), cmd.stdin(Stdio::null()).output()).await
         {
             if !out.status.success()
                 && String::from_utf8_lossy(&out.stderr).contains("Compute pool is off")
@@ -1573,10 +1567,9 @@ pub(super) async fn stage_remote_inputs(
                 "mkdir -p ~/{remote_job_rel}/in ~/{remote_job_rel}/runs/{run_id}/out{shared_part} && echo __MKDIR_OK__"
             )
         };
-        let mut mkdir = Command::new(&cl);
-        hide_window(&mut mkdir);
+        let mut mkdir = crate::transport::ssh_command(worker, via, &mkdir_cmd).await;
         let status = mkdir
-            .args(["run", "--via", via, &worker.device, &mkdir_cmd])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
             .await
@@ -1601,16 +1594,14 @@ pub(super) async fn stage_remote_inputs(
             }
         };
         let target_rel = format!("{root}/_shared/{name_s}");
-        run_cl_sync_with_options(
-            &cl,
-            &worker.device,
+        crate::transport::sync_push(
+            worker,
             &local_s,
             &target_rel,
             via,
-            false,
+            DEFAULT_EXCLUDES,
             &opts.excludes,
             false,
-            opts.checksum,
             false,
             None,
         )
@@ -1630,16 +1621,14 @@ pub(super) async fn stage_remote_inputs(
                 .unwrap_or_else(|| "dir".to_owned());
             format!("{remote_in_rel}/{name}")
         };
-        run_cl_sync_with_options(
-            &cl,
-            &worker.device,
+        crate::transport::sync_push(
+            worker,
             &abs,
             &target_rel,
             via,
-            false,
+            DEFAULT_EXCLUDES,
             &opts.excludes,
             opts.sync_delete && staged_in_rel.is_none(),
-            opts.checksum,
             true,
             remote_now_ms,
         )
@@ -1647,112 +1636,19 @@ pub(super) async fn stage_remote_inputs(
     }
 
     if !opts.files.is_empty() {
-        let mut cmd = Command::new(&cl);
-        hide_window(&mut cmd);
-        cmd.args(["send", &worker.device]);
+        let mut canonical_files = Vec::with_capacity(opts.files.len());
         for f in &opts.files {
-            cmd.arg(
+            canonical_files.push(
                 f.canonicalize()
                     .with_context(|| format!("--file not found: {}", f.display()))?,
             );
         }
-        cmd.args(["--to", &remote_in_rel, "--replace", "--via", via]);
-        let st = cmd.output().await?;
-        ensure!(
-            st.status.success(),
-            "cl send failed for {}: {}",
-            worker.name,
-            String::from_utf8_lossy(&st.stderr).trim()
-        );
+        crate::transport::send_files(worker, &canonical_files, &remote_in_rel, via).await?;
     }
     Ok(StagePlan {
         out_subdir,
         staged_in_rel,
     })
-}
-
-pub(super) async fn run_cl_sync(
-    cl: &Path,
-    device: &str,
-    local: &Path,
-    remote_rel: &str,
-    via: &str,
-    pull: bool,
-) -> Result<()> {
-    run_cl_sync_with_options(
-        cl,
-        device,
-        local,
-        remote_rel,
-        via,
-        pull,
-        &[],
-        false,
-        false,
-        false,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_cl_sync_with_options(
-    cl: &Path,
-    device: &str,
-    local: &Path,
-    remote_rel: &str,
-    via: &str,
-    pull: bool,
-    extra_excludes: &[String],
-    delete: bool,
-    checksum: bool,
-    fresh_mtime: bool,
-    remote_now_ms: Option<i64>,
-) -> Result<()> {
-    let mut cmd = Command::new(cl);
-    hide_window(&mut cmd);
-    cmd.args([
-        "sync",
-        device,
-        &local.to_string_lossy(),
-        remote_rel,
-        "--via",
-        via,
-    ]);
-    if pull {
-        cmd.arg("--pull");
-    } else {
-        if delete {
-            cmd.arg("--delete");
-        }
-        if checksum {
-            cmd.arg("--verify");
-        }
-        if fresh_mtime {
-            cmd.arg("--fresh-mtime");
-            if let Some(ms) = remote_now_ms {
-                cmd.args(["--remote-now-ms", &ms.to_string()]);
-            }
-        }
-        for pat in DEFAULT_EXCLUDES {
-            cmd.args(["--exclude", pat]);
-        }
-        for pat in extra_excludes {
-            if !pat.trim().is_empty() {
-                cmd.args(["--exclude", pat.trim()]);
-            }
-        }
-    }
-    let out = cmd.output().await.context("could not start `cl sync`")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "cl sync {} failed: {}",
-            if pull { "pull" } else { "push" },
-            err.trim()
-        );
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1768,8 +1664,7 @@ async fn run_remote_task(
     pull_lock: Option<Arc<Mutex<()>>>,
 ) -> Result<RunReport> {
     let started = Instant::now();
-    let cl = current_exe_or_cl();
-    let via = opts.via.as_arg();
+    let via = opts.via;
     let root = &cfg.remote_staging_root;
     let remote_job_rel = format!("{root}/{job_id}");
 
@@ -1845,31 +1740,12 @@ async fn run_remote_task(
             "staged_in_excludes": if staged_in_rel.is_some() { staged_excludes } else { Vec::new() },
             "skip_job_lock": skip_job_lock,
         });
-        let tmp = tempfile::Builder::new().prefix("cl-pool-spec-").tempdir()?;
+        let tmp = tempfile::Builder::new().prefix("rl-pool-spec-").tempdir()?;
         let spec_path = tmp.path().join(&spec_name);
         std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec)?)?;
-        let mut send_cmd = Command::new(&cl);
-        hide_window(&mut send_cmd);
-        let send_st = send_cmd
-            .args([
-                "send",
-                &worker.device,
-                &spec_path.to_string_lossy(),
-                "--to",
-                &remote_job_rel,
-                "--replace",
-                "--via",
-                via,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-        ensure!(
-            send_st.success(),
-            "could not send job spec to {}",
-            worker.name
-        );
+        crate::transport::send_files(worker, &[spec_path], &remote_job_rel, via)
+            .await
+            .with_context(|| format!("could not send job spec to {}", worker.name))?;
         // Release local staging lock once the spec is uploaded; worker's own
         // `.job.lock` + per-run `runs/<run_id>/out` handles execution serialization.
         drop(_stage_lock);
@@ -1883,10 +1759,10 @@ async fn run_remote_task(
                 r#"python3 ~/.local/bin/render-worker.py exec ~/{remote_job_rel}/{spec_name} --run-id "{run_id}""#
             )
         };
-        run_cl_remote_command(&cl, via, &worker.device, &exec_cmd, opts.capture_output).await?
+        run_ssh_remote_command(worker, via, &exec_cmd, opts.capture_output).await?
     } else {
         drop(_stage_lock);
-        // Pure cross-platform fallback for any Linux/macOS Computer Link peer
+        // Pure cross-platform fallback for any Linux/macOS SSH peer
         // without render-worker.py installed.
         let out_rel = format!("{remote_job_rel}/{effective_out_subdir}");
         let remote_cmd = build_fallback_unix_command(
@@ -1896,7 +1772,7 @@ async fn run_remote_task(
             &out_rel,
             shared_name.as_deref(),
         );
-        run_cl_remote_command(&cl, via, &worker.device, &remote_cmd, opts.capture_output).await?
+        run_ssh_remote_command(worker, via, &remote_cmd, opts.capture_output).await?
     };
 
     let mut out_files = Vec::new();
@@ -1906,9 +1782,9 @@ async fn run_remote_task(
         let remote_out_rel = format!("{remote_job_rel}/{effective_out_subdir}");
         let sync_res = if let Some(lock) = pull_lock {
             let _g = lock.lock().await;
-            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await
+            crate::transport::sync_pull(worker, &remote_out_rel, out_dir, via).await
         } else {
-            run_cl_sync(&cl, &worker.device, out_dir, &remote_out_rel, via, true).await
+            crate::transport::sync_pull(worker, &remote_out_rel, out_dir, via).await
         };
         if exit_code == 0 {
             sync_res?;
@@ -1926,10 +1802,9 @@ async fn run_remote_task(
             } else {
                 format!("rm -rf ~/{remote_job_rel}/{sub}")
             };
-            let mut clean_cmd = Command::new(&cl);
-            hide_window(&mut clean_cmd);
+            let mut clean_cmd = crate::transport::ssh_command(worker, via, &cleanup).await;
             let _ = clean_cmd
-                .args(["run", "--via", via, &worker.device, &cleanup])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -1949,10 +1824,9 @@ async fn run_remote_task(
         } else {
             format!("rm -rf ~/{remote_job_rel}")
         };
-        let mut clean_cmd = Command::new(&cl);
-        hide_window(&mut clean_cmd);
+        let mut clean_cmd = crate::transport::ssh_command(worker, via, &cleanup).await;
         let _ = clean_cmd
-            .args(["run", "--via", via, &worker.device, &cleanup])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -1993,16 +1867,13 @@ pub(crate) fn strip_render_metrics(text: &str) -> String {
     out
 }
 
-async fn run_cl_remote_command(
-    cl: &Path,
-    via: &str,
-    device: &str,
+async fn run_ssh_remote_command(
+    worker: &WorkerConfig,
+    via: Route,
     remote_cmd: &str,
     capture_output: bool,
 ) -> Result<(i32, Option<String>, bool, Option<String>, bool)> {
-    let mut cmd = Command::new(cl);
-    hide_window(&mut cmd);
-    cmd.args(["run", "--via", via, device, remote_cmd]);
+    let mut cmd = crate::transport::ssh_command(worker, via, remote_cmd).await;
     if capture_output {
         cmd.stdin(Stdio::null());
         let out = super::run_command_output(&mut cmd, None).await?;
@@ -2066,7 +1937,7 @@ async fn run_cl_remote_command(
                 .is_err()
             {
                 err_task.abort();
-                log::warn!("Computer Link exited with the error stream still open");
+                log::warn!("Remote SSH command exited with the error stream still open");
             }
             Ok((status.code().unwrap_or(1), None, false, None, false))
         }
@@ -2408,8 +2279,7 @@ pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
     }
 
     if ephemeral && !keep_remote {
-        let cl = current_exe_or_cl();
-        let via = base_arc.via.as_arg();
+        let via = base_arc.via;
         let root = &cfg.remote_staging_root;
         for (worker, _) in &remote_workers {
             let cleanup = if worker.os.eq_ignore_ascii_case("windows") {
@@ -2417,10 +2287,9 @@ pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
             } else {
                 format!("rm -rf ~/{root}/{job_id}")
             };
-            let mut clean_cmd = Command::new(&cl);
-            hide_window(&mut clean_cmd);
+            let mut clean_cmd = crate::transport::ssh_command(worker, via, &cleanup).await;
             let _ = clean_cmd
-                .args(["run", "--via", via, &worker.device, &cleanup])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -2563,12 +2432,12 @@ mod tests {
                 "{in}/my file.txt".into(),
                 "{shared}/kit".into(),
             ],
-            "cl-renders",
-            "cl-renders/job1",
-            "cl-renders/job1/out",
+            "rl-renders",
+            "rl-renders/job1",
+            "rl-renders/job1/out",
             Some("assets"),
         );
-        assert!(cmd.contains("RENDER_SHARED=\"$HOME/cl-renders/_shared/assets\""));
+        assert!(cmd.contains("RENDER_SHARED=\"$HOME/rl-renders/_shared/assets\""));
         assert!(cmd.contains("'print('\\''hi world'\\'')'"));
         assert!(cmd.contains("'\"$RENDER_IN\"'/my file.txt'"));
         assert!(cmd.contains("'\"$RENDER_SHARED\"'/kit'"));
@@ -2760,7 +2629,7 @@ mod tests {
         let cfg = PoolConfig {
             version: 1,
             default_via: "auto".into(),
-            remote_staging_root: "cl-renders".into(),
+            remote_staging_root: "rl-renders".into(),
             local_min_free_mib: 0,
             mount_local: None,
             excluded: Vec::new(),

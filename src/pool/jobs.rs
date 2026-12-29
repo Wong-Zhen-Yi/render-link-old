@@ -1,8 +1,8 @@
-//! Detached async pool jobs (`cl pool submit/jobs/logs/wait/cancel` and MCP `pool_*`).
+//! Detached async pool jobs (`rl submit/jobs/logs/wait/cancel` and MCP `pool_*`).
 //!
 //! Remote workers with `render-worker.py` (e.g. `room-pc`) execute detached jobs
 //! inside a Windows Job Object so they survive SSH disconnects and tool timeouts.
-//! Local detached jobs run via a hidden `cl pool run-detached <spec.json>` child
+//! Local detached jobs run via a hidden `rl run-detached <spec.json>` child
 //! process, giving identical submit/logs/wait/cancel semantics on Linux, Windows,
 //! and macOS.
 
@@ -21,14 +21,12 @@ use tokio::process::Command;
 use super::exec::{
     ActiveJobGuard, DEFAULT_EXCLUDES, LocalJobStageLock, RunOptions, admit_local_job, bound_output,
     collect_out_files, default_local_python, job_resources_for, markdown_images_for,
-    missing_program_error, pick_target_worker, readable_job_label, run_cl_sync,
-    shared_name_from_arg, short_id, stage_local_inputs, stage_remote_inputs, validate_job_name,
+    missing_program_error, pick_target_worker, readable_job_label, shared_name_from_arg, short_id,
+    stage_local_inputs, stage_remote_inputs, validate_job_name,
 };
 use super::guard::{self, JobResources};
 use super::workloads::infer_kind;
-use super::{
-    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, hide_window, home_dir, local_memory_mib,
-};
+use super::{LockMode, PoolConfig, WorkerConfig, hide_window, home_dir, local_memory_mib};
 use crate::util::Route;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,25 +188,10 @@ fn submit_record_path(run_id: &str) -> Result<PathBuf> {
         .join(format!("{run_id}.json")))
 }
 
-fn legacy_submit_record_path(run_id: &str) -> Option<PathBuf> {
-    let home = home_dir()?;
-    Some(
-        home.join(".cache")
-            .join("computer-link")
-            .join("pool-submits")
-            .join(format!("{run_id}.json")),
-    )
-}
-
 fn load_submit_record(run_id: &str) -> Option<SubmitRecord> {
-    if let Ok(path) = submit_record_path(run_id)
-        && let Ok(text) = fs::read_to_string(path)
-        && let Ok(rec) = serde_json::from_str(&text)
-    {
-        return Some(rec);
-    }
-    let legacy = legacy_submit_record_path(run_id)?;
-    serde_json::from_str(&fs::read_to_string(legacy).ok()?).ok()
+    let path = submit_record_path(run_id).ok()?;
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn save_submit_record(rec: &SubmitRecord) {
@@ -343,11 +326,6 @@ fn local_runs_root() -> Result<PathBuf> {
     Ok(home.join(".cache").join("render-link").join("pool-runs"))
 }
 
-fn legacy_local_runs_root() -> Option<PathBuf> {
-    let home = home_dir()?;
-    Some(home.join(".cache").join("computer-link").join("pool-runs"))
-}
-
 fn local_state_file(run_id: &str) -> Result<PathBuf> {
     Ok(local_runs_root()?.join(format!("{run_id}.json")))
 }
@@ -426,16 +404,12 @@ fn remote_spec_path(os: &str, root: &str, job_id: &str, spec_name: &str) -> Stri
 }
 
 async fn worker_json_call(worker: &WorkerConfig, via: Route, args: &str) -> Result<Value> {
-    let cl = current_exe_or_cl();
     let cmd = worker_script_cmd(worker, args);
-    let mut call_cmd = Command::new(&cl);
-    hide_window(&mut call_cmd);
-    call_cmd
-        .args(["run", "--via", via.as_arg(), &worker.device, &cmd])
-        .stdin(Stdio::null());
+    let mut call_cmd = crate::transport::ssh_command(worker, via, &cmd).await;
+    call_cmd.stdin(Stdio::null());
     let output = super::run_command_output(&mut call_cmd, Some(Duration::from_secs(30)))
         .await
-        .with_context(|| format!("could not run `cl run` for {}", worker.name))?;
+        .with_context(|| format!("could not run SSH command for {}", worker.name))?;
 
     let raw_out = String::from_utf8_lossy(&output.stdout);
     // The worker answers some questions with JSON and a non-zero exit code
@@ -505,7 +479,6 @@ async fn submit_remote_worker(
     run_id: &str,
 ) -> Result<SubmitReport> {
     let t0 = Instant::now();
-    let cl = current_exe_or_cl();
     let via = opts.via;
     let root = &cfg.remote_staging_root;
     let remote_job_rel = format!("{root}/{job_id}");
@@ -563,33 +536,14 @@ async fn submit_remote_worker(
         "staged_in_excludes": staged_excludes,
     });
     let tmp = tempfile::Builder::new()
-        .prefix("cl-pool-submit-")
+        .prefix("rl-pool-submit-")
         .tempdir()?;
     let spec_path = tmp.path().join(&spec_name);
     fs::write(&spec_path, serde_json::to_vec_pretty(&spec)?)?;
 
-    let mut send_cmd = Command::new(&cl);
-    hide_window(&mut send_cmd);
-    let send_out = send_cmd
-        .args([
-            "send",
-            &worker.device,
-            &spec_path.to_string_lossy(),
-            "--to",
-            &remote_job_rel,
-            "--replace",
-            "--via",
-            via.as_arg(),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .await?;
-    ensure!(
-        send_out.status.success(),
-        "could not send job spec to {}: {}",
-        worker.name,
-        String::from_utf8_lossy(&send_out.stderr).trim()
-    );
+    crate::transport::send_files(worker, &[spec_path], &remote_job_rel, via)
+        .await
+        .with_context(|| format!("could not send job spec to {}", worker.name))?;
 
     let spec_remote = remote_spec_path(&worker.os, root, job_id, &spec_name);
     let info = worker_json_call(
@@ -816,7 +770,7 @@ fn submit_local(
     })
 }
 
-/// Executes a detached local job spec (invoked by hidden `cl pool run-detached`).
+/// Executes a detached local job spec (invoked by hidden `rl run-detached`).
 pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
     let text = fs::read_to_string(spec_path)
         .with_context(|| format!("could not read detached spec {}", spec_path.display()))?;
@@ -961,8 +915,8 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .env("RENDER_WORK", &spec.work_dir)
         .env("RENDER_SHARED", &spec.shared_str)
         .env("RENDER_MOUNT", &spec.mount_str)
-        .env("CL_POOL_NODE", "local")
-        .env("CL_JOB_OWNER", &res.owner)
+        .env("RL_POOL_NODE", "local")
+        .env("RL_JOB_OWNER", &res.owner)
         .env("MPLBACKEND", "Agg")
         .env("QT_QPA_PLATFORM", "offscreen")
         .env("NO_AT_BRIDGE", "1")
@@ -1105,28 +1059,16 @@ fn local_results(dir: &str) -> (Vec<String>, Vec<String>) {
 }
 
 fn find_existing_local_state_file(run_id: &str) -> Option<PathBuf> {
-    if let Ok(path) = local_state_file(run_id)
-        && path.is_file()
-    {
-        return Some(path);
-    }
-    let legacy = legacy_local_runs_root()?.join(format!("{run_id}.json"));
-    legacy.is_file().then_some(legacy)
+    let path = local_state_file(run_id).ok()?;
+    path.is_file().then_some(path)
 }
 
 fn read_local_states() -> Vec<LocalRunState> {
-    let mut roots = Vec::new();
-    if let Ok(root) = local_runs_root() {
-        roots.push(root);
-    }
-    if let Some(legacy) = legacy_local_runs_root() {
-        roots.push(legacy);
-    }
+    let Ok(root) = local_runs_root() else {
+        return Vec::new();
+    };
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
+    if let Ok(entries) = fs::read_dir(&root) {
         for p in entries
             .flatten()
             .map(|e| e.path())
@@ -1430,23 +1372,21 @@ fn read_local_submit_records(limit: usize) -> Vec<SubmitRecord> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for app in ["render-link", "computer-link"] {
-        let dir = home.join(".cache").join(app).join("pool-submits");
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for p in entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        {
+    let dir = home.join(".cache").join("render-link").join("pool-submits");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .map(|p| {
             let mtime = fs::metadata(&p)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((mtime, p));
-        }
-    }
+            (mtime, p)
+        })
+        .collect();
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut seen = std::collections::HashSet::new();
     files
@@ -1459,7 +1399,7 @@ fn read_local_submit_records(limit: usize) -> Vec<SubmitRecord> {
         .collect()
 }
 
-/// Merges live foreground (`rl run` / `cl pool run`) and waiting jobs reported
+/// Merges live foreground (`rl run`) and waiting jobs reported
 /// by the local load guard into `active`, skipping any `run_id` already present
 /// from detached `pool-runs` state files.
 fn merge_local_guard_jobs(
@@ -1646,14 +1586,10 @@ pub async fn job_logs(
         }
     }
 
-    let cl = current_exe_or_cl();
     for worker in matching_workers(cfg, target_hint) {
         let cmd = worker_script_cmd(&worker, &format!(r#"logs "{run_id}" --tail {tail}"#));
-        let mut log_cmd = Command::new(&cl);
-        hide_window(&mut log_cmd);
-        log_cmd
-            .args(["run", "--via", "auto", &worker.device, &cmd])
-            .stdin(Stdio::null());
+        let mut log_cmd = crate::transport::ssh_command(&worker, Route::Auto, &cmd).await;
+        log_cmd.stdin(Stdio::null());
         let out = super::run_command_output(&mut log_cmd, Some(Duration::from_secs(20))).await;
         if let Ok(res) = out
             && res.status.success()
@@ -1873,16 +1809,8 @@ pub async fn wait_job(
                     .or_else(|| text("out_rel"))
                     .unwrap_or_else(|| "out".to_owned());
                 let remote_out_rel = format!("{}/{}/{}", cfg.remote_staging_root, job, out_rel);
-                let cl = current_exe_or_cl();
-                let pulled = run_cl_sync(
-                    &cl,
-                    &worker.device,
-                    &dest,
-                    &remote_out_rel,
-                    via.as_arg(),
-                    true,
-                )
-                .await;
+                let pulled =
+                    crate::transport::sync_pull(&worker, &remote_out_rel, &dest, via).await;
                 match pulled {
                     Ok(()) => {
                         if let Some(mut rec) = record.clone() {
@@ -1961,7 +1889,7 @@ struct LocalLive {
 }
 
 pub(crate) fn has_live_local_jobs() -> bool {
-    !local_live_jobs("cl-renders").is_empty()
+    !local_live_jobs("rl-renders").is_empty()
 }
 
 /// Every local job that can still be cancelled: detached runs that are queued,
@@ -2226,12 +2154,12 @@ mod tests {
     #[test]
     fn job_file_path_expands_inside_quotes_on_every_worker() {
         assert_eq!(
-            remote_spec_path("linux", "cl-renders", "job", "job.1.json"),
-            "$HOME/cl-renders/job/job.1.json"
+            remote_spec_path("linux", "rl-renders", "job", "job.1.json"),
+            "$HOME/rl-renders/job/job.1.json"
         );
         assert_eq!(
-            remote_spec_path("windows", "cl-renders", "job", "job.1.json"),
-            r"%USERPROFILE%\cl-renders\job\job.1.json"
+            remote_spec_path("windows", "rl-renders", "job", "job.1.json"),
+            r"%USERPROFILE%\rl-renders\job\job.1.json"
         );
     }
 
@@ -2240,6 +2168,9 @@ mod tests {
         let win = WorkerConfig {
             name: "room-pc".into(),
             device: "room-pc".into(),
+            host: None,
+            user: None,
+            ssh_port: None,
             os: "windows".into(),
             cpu_slots: 2,
             gpu_slots: 1,

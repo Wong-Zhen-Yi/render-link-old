@@ -1,8 +1,8 @@
-//! Multi-machine parallel compute pool (`cl pool`, `cl map`, `cl pipeline`).
+//! Multi-machine parallel compute pool (`rl run`, `rl submit`, `rl map`, `rl pipeline`).
 //!
 //! Parallelizes arbitrary commands, item fan-outs, and multi-stage DAG pipelines
-//! across this computer and trusted Computer Link peers (e.g. Ubuntu + Room-PC)
-//! over LAN/Tailscale. Works on Linux, Windows, and macOS.
+//! across this computer and remote SSH/Tailscale peers (e.g. Ubuntu + Room-PC).
+//! Works on Linux, Windows, and macOS.
 
 mod cpu;
 pub mod dag;
@@ -59,6 +59,12 @@ impl LockMode {
 pub struct WorkerConfig {
     pub name: String,
     pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
     #[serde(default = "default_os")]
     pub os: String,
     #[serde(default = "default_cpu_slots")]
@@ -109,7 +115,7 @@ fn default_via() -> String {
     "auto".to_owned()
 }
 fn default_staging_root() -> String {
-    "cl-renders".to_owned()
+    "rl-renders".to_owned()
 }
 fn default_local_min_ram() -> u64 {
     if cfg!(target_os = "macos") {
@@ -125,15 +131,6 @@ impl PoolConfig {
         Ok(home.join(".config").join("render-link").join("pool.json"))
     }
 
-    fn legacy_computer_link_config_path() -> Option<PathBuf> {
-        Some(
-            home_dir()?
-                .join(".config")
-                .join("computer-link")
-                .join("pool.json"),
-        )
-    }
-
     pub fn load() -> Result<Self> {
         let path = Self::config_path()?;
         if path.is_file() {
@@ -141,20 +138,6 @@ impl PoolConfig {
                 .with_context(|| format!("could not read {}", path.display()))?;
             let mut cfg: Self = serde_json::from_str(&text)
                 .with_context(|| format!("could not parse {}", path.display()))?;
-            if cfg.mount_local.is_none() {
-                cfg.mount_local = detect_local_mount();
-            }
-            return Ok(cfg);
-        }
-
-        // Seamless migration from ~/.config/computer-link/pool.json when present.
-        if let Some(legacy) = Self::legacy_computer_link_config_path()
-            && legacy.is_file()
-        {
-            let text = std::fs::read_to_string(&legacy)
-                .with_context(|| format!("could not read {}", legacy.display()))?;
-            let mut cfg: Self = serde_json::from_str(&text)
-                .with_context(|| format!("could not parse {}", legacy.display()))?;
             if cfg.mount_local.is_none() {
                 cfg.mount_local = detect_local_mount();
             }
@@ -169,7 +152,7 @@ impl PoolConfig {
         Ok(Self {
             version: 1,
             default_via: "auto".to_owned(),
-            remote_staging_root: "cl-renders".to_owned(),
+            remote_staging_root: "rl-renders".to_owned(),
             local_min_free_mib: default_local_min_ram(),
             mount_local: detect_local_mount(),
             excluded: Vec::new(),
@@ -203,7 +186,7 @@ impl PoolConfig {
             })
             .unwrap_or_default();
         let mut workers = Vec::new();
-        let mut staging_root = "cl-renders".to_owned();
+        let mut staging_root = "rl-renders".to_owned();
         if let Some(map) = raw.get("workers").and_then(|v| v.as_object()) {
             for (name, val) in map {
                 if val.get("kind").and_then(|v| v.as_str()) == Some("local") {
@@ -225,6 +208,12 @@ impl PoolConfig {
                 workers.push(WorkerConfig {
                     name: name.clone(),
                     device,
+                    host: val.get("host").and_then(|v| v.as_str()).map(str::to_owned),
+                    user: val.get("user").and_then(|v| v.as_str()).map(str::to_owned),
+                    ssh_port: val
+                        .get("ssh_port")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u16::try_from(p).ok()),
                     os,
                     cpu_slots: 2,
                     gpu_slots: 1,
@@ -296,10 +285,6 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(first)
         .or_else(|| std::env::var_os(second))
         .map(PathBuf::from)
-}
-
-pub fn current_exe_or_cl() -> PathBuf {
-    crate::util::cl_exe()
 }
 
 /// Ensures delegated pool helper commands and worker jobs never flash or open
@@ -621,7 +606,7 @@ pub(crate) async fn run_command_output(
                 exec::read_job_log(err_pipe, exit_rx),
             );
             if out_incomplete || err_incomplete {
-                log::warn!("Computer Link exited with incomplete output");
+                log::warn!("Remote command exited with incomplete output");
             }
             Ok::<_, std::io::Error>(std::process::Output {
                 status: status?,
@@ -665,7 +650,6 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
         return node_from_guard(worker, gs.clone());
     }
 
-    let cl = current_exe_or_cl();
     let probe_cmd = if worker.uses_worker_script && worker.os.eq_ignore_ascii_case("windows") {
         r#"py -3 "%USERPROFILE%\.local\bin\render-worker.py" status"#.to_owned()
     } else if worker.uses_worker_script {
@@ -674,11 +658,8 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
         r#"if [ -e "$HOME/.local/share/Alterra/pool-participation.json" ]; then cat "$HOME/.local/share/Alterra/pool-participation.json"; else echo __ONLINE__; fi"#.to_owned()
     };
 
-    let mut probe = Command::new(&cl);
-    hide_window(&mut probe);
-    probe
-        .args(["run", "--via", via.as_arg(), &worker.device, &probe_cmd])
-        .stdin(Stdio::null());
+    let mut probe = crate::transport::ssh_command(worker, via, &probe_cmd).await;
+    probe.stdin(Stdio::null());
     // When the guard snapshot already arrived (older host without cpu_count),
     // cap the fallback SSH wait so busy workers never stall pool_status for 12 s.
     let timeout = if remote_guard.is_some() && tool.is_none() {
@@ -948,37 +929,8 @@ fn is_worker_device(workers: &[WorkerConfig], name: &str) -> bool {
     workers.iter().any(|w| w.device.to_ascii_lowercase() == key)
 }
 
-/// Device entry parsed from `cl devices --json`.
-#[derive(Debug, Clone, Deserialize)]
-struct DeviceEntry {
-    name: String,
-    #[serde(default)]
-    address: Option<String>,
-    #[serde(default)]
-    path: String,
-    #[serde(default, alias = "computer_link")]
-    app: Option<String>,
-    #[serde(default)]
-    commit: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum DevicesPayload {
-    Wrapped { devices: Vec<DeviceEntry> },
-    List(Vec<DeviceEntry>),
-}
-
-fn parse_cl_devices_json(bytes: &[u8]) -> Option<Vec<DeviceEntry>> {
-    match serde_json::from_slice::<DevicesPayload>(bytes).ok()? {
-        DevicesPayload::Wrapped { devices } => Some(devices),
-        DevicesPayload::List(devices) => Some(devices),
-    }
-}
-
-fn short_commit(raw: &str) -> String {
-    raw.chars().take(7).collect()
-}
+/// Peer device discovered via Tailscale.
+type DeviceEntry = crate::transport::PeerDevice;
 
 /// Puts the survey's answers over existing device hints. When two devices share
 /// a short name, the later one wins.
@@ -990,9 +942,9 @@ fn merge_survey(
     for d in devices {
         let key = hint_key(&d.name);
         let hint = hints.entry(key.clone()).or_default();
-        hint.online = d.path != "offline";
-        hint.hosting = d.app.as_deref().map(|a| a.starts_with("hosting"));
-        hint.commit = d.commit.as_deref().map(short_commit);
+        hint.online = d.online && d.path != "offline";
+        hint.hosting = None;
+        hint.commit = None;
         hint.route_path = Some(d.path);
         if !hint.can_wake {
             hint.can_wake = can_wake(&key, &d.name);
@@ -1010,73 +962,18 @@ fn hint_for(hints: &HashMap<String, DeviceSurveyHint>, worker: &WorkerConfig) ->
         })
 }
 
-async fn query_cl_devices() -> Option<Vec<DeviceEntry>> {
-    // Computer Link can spend five seconds probing an online PC that isn't
-    // hosting. Allow time for it to return the device's address afterwards.
-    survey_devices(std::time::Duration::from_secs(8)).await
+async fn query_tailscale_devices() -> Option<Vec<DeviceEntry>> {
+    survey_devices(std::time::Duration::from_secs(5)).await
 }
 
 async fn survey_devices(timeout: std::time::Duration) -> Option<Vec<DeviceEntry>> {
-    let cl = current_exe_or_cl();
-    let mut cmd = Command::new(&cl);
-    hide_window(&mut cmd);
-    cmd.args(["devices", "--json"]).stdin(Stdio::null());
-    let out = run_command_output(&mut cmd, Some(timeout)).await.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let devices = parse_cl_devices_json(&out.stdout)?;
-    cache_device_addresses(&devices);
-    Some(devices)
+    crate::transport::discover_devices(timeout).await
 }
 
-type AddrCache = (std::time::Instant, HashMap<String, String>);
-
-fn addr_cache() -> &'static std::sync::Mutex<Option<AddrCache>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AddrCache>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn cache_device_addresses(devices: &[DeviceEntry]) {
-    let mut map = HashMap::new();
-    for d in devices {
-        if let Some(addr) = d
-            .address
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-        {
-            map.insert(hint_key(&d.name), addr.to_owned());
-        }
-    }
-    if !map.is_empty()
-        && let Ok(mut guard) = addr_cache().lock()
-    {
-        *guard = Some((std::time::Instant::now(), map));
-    }
-}
-
-/// Resolves a Computer Link device name (e.g. `room-pc`) to its Tailscale IP
-/// address using a 60-second cache backed by `cl devices --json`.
+/// Resolves a peer device name (e.g. `room-pc`) to its Tailscale IP address
+/// using a 60-second cache backed by `tailscale status --json`.
 pub(crate) async fn resolve_device_address(device: &str) -> Option<String> {
-    if device.parse::<std::net::IpAddr>().is_ok() {
-        return Some(device.to_owned());
-    }
-    let key = hint_key(device);
-    if let Ok(guard) = addr_cache().lock()
-        && let Some((ts, map)) = guard.as_ref()
-        && ts.elapsed() < std::time::Duration::from_secs(60)
-    {
-        return map.get(&key).cloned();
-    }
-    let devices = query_cl_devices().await?;
-    devices
-        .into_iter()
-        .find(|d| hint_key(&d.name) == key)
-        .and_then(|d| d.address)
-        .map(|a| a.trim().to_owned())
-        .filter(|a| !a.is_empty())
+    crate::transport::resolve_device_address(device).await
 }
 
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
@@ -1115,7 +1012,7 @@ async fn gather_for(cfg: &PoolConfig, tool: Option<&'static str>, via: Route) ->
         });
     }
 
-    if let Some(devices) = query_cl_devices().await {
+    if let Some(devices) = query_tailscale_devices().await {
         let filtered: Vec<DeviceEntry> = devices
             .into_iter()
             .filter(|d| is_worker_device(&workers, &d.name))
@@ -2176,13 +2073,14 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "name": name, "device": device })).unwrap()
     }
 
-    fn device(name: &str, path: &str, app: Option<&str>, commit: Option<&str>) -> DeviceEntry {
+    fn device(name: &str, path: &str, online: bool) -> DeviceEntry {
         DeviceEntry {
             name: name.into(),
+            dns_name: None,
             address: None,
+            os: None,
+            online,
             path: path.into(),
-            app: app.map(str::to_owned),
-            commit: commit.map(str::to_owned),
         }
     }
 
@@ -2250,14 +2148,9 @@ mod tests {
         merge_survey(
             &mut hints,
             vec![
-                device("A", "offline", None, None),
-                device(
-                    "lan-only",
-                    "offline",
-                    Some("hosting, ready (LAN only)"),
-                    None,
-                ),
-                device("idle", "direct", Some("not hosting"), None),
+                device("A", "offline", false),
+                device("lan-only", "offline", false),
+                device("idle", "direct", true),
             ],
             |key, _| key == "idle",
         );
@@ -2266,9 +2159,7 @@ mod tests {
         assert_eq!((a.hosting, a.commit.as_deref()), (None, None));
         assert_eq!(a.route_path.as_deref(), Some("offline"));
         assert!(!hints["lan-only"].online);
-        assert_eq!(hints["lan-only"].hosting, Some(true));
         assert!(hints["idle"].online && hints["idle"].can_wake);
-        assert_eq!(hints["idle"].hosting, Some(false));
         assert_eq!(hints["untouched"].commit.as_deref(), Some("abc"));
     }
 
@@ -2277,10 +2168,7 @@ mod tests {
         let mut hints = HashMap::new();
         merge_survey(
             &mut hints,
-            vec![
-                device("pc", "direct", Some("hosting, ready"), Some("1111111")),
-                device("pc", "offline", None, None),
-            ],
+            vec![device("pc", "direct", true), device("pc", "offline", false)],
             |_, _| false,
         );
         assert!(!hints["pc"].online);
@@ -2377,35 +2265,5 @@ mod tests {
             !node.busy,
             "a CPU-lane job should not mark the heavy/GPU lane busy"
         );
-    }
-
-    #[test]
-    fn parse_cl_devices_json_handles_wrapped_and_bare_payloads() {
-        let wrapped = br#"{
-          "devices": [
-            {
-              "address": "100.84.147.92",
-              "commit": "7f55ba6ddaf44fc3464731fb21237e9b90dcc552",
-              "computer_link": "hosting, ready",
-              "name": "room-pc",
-              "path": "direct"
-            }
-          ]
-        }"#;
-        let devs = parse_cl_devices_json(wrapped).expect("wrapped devices JSON should parse");
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].name, "room-pc");
-        assert_eq!(devs[0].path, "direct");
-        assert_eq!(devs[0].app.as_deref(), Some("hosting, ready"));
-        assert_eq!(
-            devs[0].commit.as_deref(),
-            Some("7f55ba6ddaf44fc3464731fb21237e9b90dcc552")
-        );
-
-        let bare = br#"[{"name":"mac","path":"offline","app":null,"commit":null}]"#;
-        let devs2 = parse_cl_devices_json(bare).expect("bare array JSON should parse");
-        assert_eq!(devs2.len(), 1);
-        assert_eq!(devs2[0].name, "mac");
-        assert_eq!(devs2[0].path, "offline");
     }
 }

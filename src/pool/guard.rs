@@ -7,7 +7,7 @@
 //! `render-offload`, and `workload.py`.
 //!
 //! Hard rules:
-//! - Never kills or pauses a process that Computer Link's pool did not start.
+//! - Never kills or pauses a process that Render Link's pool did not start.
 //! - External heavy jobs (Blender, Python, Unreal, Cargo/rustc, Bob) are grouped
 //!   across worker processes and counted/reported only.
 //! - Never modifies OS swap or system settings.
@@ -30,7 +30,7 @@ use crate::process::{self as activity, ProcessInfo};
 
 /// Default TCP port for Render Link's read-only HTTP load-guard snapshot server.
 pub const DEFAULT_GUARD_PORT: u16 = 47825;
-/// Includes a cold Computer Link device lookup and the guard HTTP request.
+/// Includes a cold Tailscale device lookup and the guard HTTP request.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use super::{
@@ -111,17 +111,17 @@ impl GuardPolicy {
                 max_heavy_jobs: 2,
             }
         };
-        if let Some(v) = env_u64("CL_GUARD_WARN_MIB") {
+        if let Some(v) = env_u64("RL_GUARD_WARN_MIB") {
             policy.warn_mib = v;
             policy.resume_mib = v.saturating_add(512);
         }
-        if let Some(v) = env_u64("CL_GUARD_ACT_MIB") {
+        if let Some(v) = env_u64("RL_GUARD_ACT_MIB") {
             policy.act_mib = v;
         }
-        if let Some(v) = env_u64("CL_GUARD_CRITICAL_MIB") {
+        if let Some(v) = env_u64("RL_GUARD_CRITICAL_MIB") {
             policy.critical_mib = v;
         }
-        if let Some(v) = env_u64("CL_GUARD_EXTERNAL_WARN_MIB") {
+        if let Some(v) = env_u64("RL_GUARD_EXTERNAL_WARN_MIB") {
             policy.external_warn_mib = v;
         }
         policy
@@ -190,7 +190,7 @@ impl JobResources {
 
 pub fn default_owner() -> String {
     for key in [
-        "CL_JOB_OWNER",
+        "RL_JOB_OWNER",
         "T3_THREAD_TITLE",
         "T3_THREAD_NAME",
         "T3_THREAD_ID",
@@ -462,7 +462,7 @@ impl Drop for WaitingGuard {
 }
 
 pub fn alterra_dir() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("CL_GUARD_STATE_DIR") {
+    if let Ok(custom) = std::env::var("RL_GUARD_STATE_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
@@ -1078,15 +1078,15 @@ fn read_waiting_jobs(
         }
     }
 
-    // Also inspect render-worker.py's queued runs in ~/cl-renders/_runs/*.json
+    // Also inspect render-worker.py's queued runs in ~/rl-renders/_runs/*.json
     // so remote Windows/Linux workers report render-offload queued jobs in the
     // same unified waiting list and never miscount queued render-worker.py
     // processes as unlocked external Python.
     if let Some(finished_runs) = finished_runs
-        && std::env::var_os("CL_GUARD_STATE_DIR").is_none()
+        && std::env::var_os("RL_GUARD_STATE_DIR").is_none()
         && let Some(home) = home_dir()
     {
-        let runs_dir = home.join("cl-renders").join("_runs");
+        let runs_dir = home.join("rl-renders").join("_runs");
         for st in read_queued_runs(&runs_dir, finished_runs) {
             if seen_ids.contains(&st.run_id) {
                 continue;
@@ -1306,7 +1306,7 @@ pub fn wrap_memory_limited_command(
         && linux_systemd_scope_available()
     {
         let unit = format!(
-            "cl-pool-{}.scope",
+            "rl-pool-{}.scope",
             scope_tag
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
@@ -1808,7 +1808,7 @@ impl GuardMonitor {
     /// `guard-state.json` when anything meaningful changed.
     pub fn sample_and_enforce(&mut self) -> GuardSnapshot {
         let (ram_total_mib, real_free) = local_memory_mib();
-        let ram_free_mib = env_u64("CL_GUARD_FAKE_FREE_MIB").or(real_free);
+        let ram_free_mib = env_u64("RL_GUARD_FAKE_FREE_MIB").or(real_free);
         let psi = read_memory_pressure_full_avg10();
         let heavy_lock_held = is_heavy_lock_busy();
         let procs = activity::process_snapshot();
@@ -1926,7 +1926,7 @@ fn append_guard_event(event: &GuardEvent) {
     }
 }
 
-/// Lightweight background task run inside `computer-link host --managed`.
+/// Lightweight background task run inside `render-link guard`.
 /// Uses 5s ticks when completely idle and 2s ticks when jobs are running or
 /// memory is below the warn threshold.
 pub async fn run_guard_loop(shutdown: Arc<Notify>) {
@@ -1986,7 +1986,7 @@ pub(super) fn admission_snapshot() -> GuardSnapshot {
 
 fn load_snapshot(admission: bool) -> GuardSnapshot {
     let mut cached = None;
-    if env_u64("CL_GUARD_FAKE_FREE_MIB").is_none()
+    if env_u64("RL_GUARD_FAKE_FREE_MIB").is_none()
         && let Some(path) = guard_state_path()
         && let Ok(bytes) = fs::read(&path)
         && let Ok(mut snap) = serde_json::from_slice::<GuardSnapshot>(&bytes)
@@ -2003,7 +2003,7 @@ fn load_snapshot(admission: bool) -> GuardSnapshot {
         cached = Some(snap);
     }
     let (ram_total, real_free) = local_memory_mib();
-    let ram_free_mib = env_u64("CL_GUARD_FAKE_FREE_MIB").or(real_free);
+    let ram_free_mib = env_u64("RL_GUARD_FAKE_FREE_MIB").or(real_free);
     let mut monitor = GuardMonitor::new(ram_total);
     let psi = read_memory_pressure_full_avg10();
     let heavy_lock_held = is_heavy_lock_busy();

@@ -71,7 +71,7 @@ fn run_json_keeps_stdout_valid_json() {
     let output = Command::new(env!("CARGO_BIN_EXE_rl"))
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
-        .env("CL_GUARD_FAKE_FREE_MIB", "16384")
+        .env("RL_GUARD_FAKE_FREE_MIB", "16384")
         .args([
             "run",
             "--target",
@@ -137,7 +137,7 @@ fn pipeline_json_keeps_stdout_valid_json() {
     let output = Command::new(env!("CARGO_BIN_EXE_rl"))
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
-        .env("CL_GUARD_FAKE_FREE_MIB", "16384")
+        .env("RL_GUARD_FAKE_FREE_MIB", "16384")
         .args(["pipeline", "--json"])
         .arg(&pipe)
         .output()
@@ -172,7 +172,7 @@ fn render_worker_script_passes_its_own_tests() {
     let output = match Command::new(python)
         .args(args)
         .args(["-B", script])
-        .env("CL_TEST_POOL_BINARY", env!("CARGO_BIN_EXE_render-link"))
+        .env("RL_TEST_POOL_BINARY", env!("CARGO_BIN_EXE_render-link"))
         .output()
     {
         Ok(output) => output,
@@ -192,7 +192,7 @@ fn isolated(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rl"));
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
-        .env("CL_GUARD_FAKE_FREE_MIB", "16384");
+        .env("RL_GUARD_FAKE_FREE_MIB", "16384");
     cmd
 }
 
@@ -240,7 +240,7 @@ fn device_first_runs_preserve_child_flags_and_exit_codes() {
 #[test]
 fn inspect_local_jobs_and_configuration_without_changing_them() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("cl-renders/_runs");
+    let dir = home.path().join("rl-renders/_runs");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("render.json"),
