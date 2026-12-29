@@ -8,9 +8,36 @@ fn help_lists_primary_subcommands() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
-    for sub in ["gui", "guard", "pool", "map", "pipeline", "mcp"] {
+    for sub in [
+        "gui",
+        "guard",
+        "mcp",
+        "status",
+        "run",
+        "submit",
+        "jobs",
+        "logs",
+        "wait",
+        "cancel",
+        "watch",
+        "map",
+        "pipeline",
+        "participation",
+        "config",
+    ] {
         assert!(stdout.contains(sub), "missing `{sub}` in help:\n{stdout}");
     }
+
+    // Legacy `pool` subcommand group also stays supported.
+    let pool_help = Command::new(env!("CARGO_BIN_EXE_render-link"))
+        .args(["pool", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        pool_help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pool_help.stderr)
+    );
 }
 
 #[test]

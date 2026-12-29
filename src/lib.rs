@@ -17,8 +17,8 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Program file name, without `.exe`.
 pub const PROGRAM: &str = "render-link";
-/// Short CLI name.
-pub const COMMAND: &str = "render-link";
+/// Short CLI name installed alongside `render-link`.
+pub const COMMAND: &str = "rl";
 
 #[derive(Parser)]
 #[command(
@@ -41,17 +41,16 @@ enum Command {
         #[arg(long, default_value_t = pool::guard::DEFAULT_GUARD_PORT)]
         port: u16,
     },
-    /// Parallelize commands, item fan-outs, and DAG pipelines across your computers.
+    /// Serve Render Link's compute-pool tools to coding agents over MCP stdio.
+    Mcp,
+    /// Backwards-compatible alias for `rl <subcommand>` (matches `cl pool ...`).
+    #[command(hide = true)]
     Pool {
         #[command(subcommand)]
         command: pool::PoolCommand,
     },
-    /// Fan out a command over items, files, globs, or numeric ranges across your computers.
-    Map(pool::PoolMapArgs),
-    /// Execute a multi-stage parallel DAG pipeline JSON across your computers.
-    Pipeline(pool::PoolPipelineArgs),
-    /// Serve Render Link's compute-pool tools to coding agents over MCP stdio.
-    Mcp,
+    #[command(flatten)]
+    Direct(pool::PoolCommand),
 }
 
 pub fn main() {
@@ -59,7 +58,7 @@ pub fn main() {
         .format_target(false)
         .init();
     if let Err(e) = entry() {
-        eprintln!("[render-link ERROR] {e:#}");
+        eprintln!("[rl ERROR] {e:#}");
         std::process::exit(1);
     }
 }
@@ -85,19 +84,11 @@ fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Gui => gui::run(),
         Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
-        Command::Pool { command } => {
+        Command::Mcp => mcp::main(),
+        Command::Pool { command } | Command::Direct(command) => {
             let code = pool_runtime()?.block_on(pool::main(command))?;
             std::process::exit(code);
         }
-        Command::Map(args) => {
-            let code = pool_runtime()?.block_on(pool::cmd_map(args))?;
-            std::process::exit(code);
-        }
-        Command::Pipeline(args) => {
-            let code = pool_runtime()?.block_on(pool::cmd_pipeline(args))?;
-            std::process::exit(code);
-        }
-        Command::Mcp => mcp::main(),
     }
 }
 

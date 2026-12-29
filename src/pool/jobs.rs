@@ -645,8 +645,8 @@ async fn submit_remote_worker(
 
 fn wait_command_for(run_id: &str, out: Option<&str>) -> String {
     match out {
-        Some(_) => format!("render-link pool wait {run_id} --json"),
-        None => format!("render-link pool wait {run_id} --out <dir> --json"),
+        Some(_) => format!("rl wait {run_id} --json"),
+        None => format!("rl wait {run_id} --out <dir> --json"),
     }
 }
 
@@ -803,7 +803,7 @@ fn submit_local(
         upload_s: round2(t0.elapsed().as_secs_f64()),
         owner: resources.owner,
         out_dir: Some(out_dir.to_string_lossy().into_owned()),
-        wait_command: format!("render-link pool wait {run_id} --json"),
+        wait_command: format!("rl wait {run_id} --json"),
     })
 }
 

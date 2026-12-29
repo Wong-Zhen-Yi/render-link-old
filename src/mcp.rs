@@ -35,7 +35,7 @@ guard, using Computer Link (`cl`) for fast LAN/Tailscale transport. \
 Call `pool_status` first for a one-shot overview of machines, RAM, GPU/VRAM, locks, shared mount, \
 and active jobs. \
 For anything longer than ~20 s: `pool_submit` with `out` set to a local folder, then run the \
-returned `wait_command` (`render-link pool wait <run_id> --json`) as a background shell command. \
+returned `wait_command` (`rl wait <run_id> --json`) as a background shell command. \
 It ends when the job does, which notifies the agent, and prints absolute result paths plus ready \
 Markdown image tags. `pool_wait` does the same in calls of at most 540 s; `pool_jobs` shows every \
 job with its owner; `pool_logs` and `pool_cancel` take the `run_id`. Give jobs a `timeout_seconds`, \

@@ -6,10 +6,12 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 
 ## Features
 
-- **Desktop Monitor (`render-link` / `render-link gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, local **Compute pool** participation toggle, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, and videos.
-- **Compute Pool CLI (`render-link pool`, `render-link map`, `render-link pipeline`):**
-  - `render-link pool status` — machines, RAM, GPU/VRAM, load-guard state, locks, shared mount, active jobs.
-  - `render-link pool run` / `submit` / `wait` / `jobs` / `logs` / `cancel` / `watch` / `config` / `participation`.
+- **Desktop Monitor (`rl` / `render-link` / `rl gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, local **Compute pool** participation toggle, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, and videos.
+- **Agent-Friendly CLI (`rl` / `render-link`):**
+  - `rl status [--json]` — machines, RAM, GPU/VRAM, load-guard state, locks, shared mount, active jobs.
+  - `rl run` / `rl submit` / `rl wait <run_id> --json` / `rl jobs --json` / `rl logs <run_id>` / `rl cancel <run_id>` / `rl watch --json` / `rl config` / `rl participation [on|off]`.
+  - `rl map` / `rl pipeline` — parallel work-stealing fan-out and DAG pipelines.
+  - `render-link pool <subcommand>` also remains supported as a backwards-compatible alias.
   - Lock-lane scheduling (`auto`, `cpu`, `gpu`, `none`), RAM/VRAM reservations (`--reserve-ram-mib`, `--reserve-vram-mib`, `--whole-gpu`), per-job memory limits (`systemd-run` `MemoryMax` on Linux, Job Object limits on Windows), and single-machine Blender delegation.
 - **Standalone Load Guard (`render-link guard`):** background RAM/VRAM monitor that holds new jobs and pauses/resumes pool-started jobs under memory pressure, serving read-only snapshots on `GET /guard` (default port `47825`).
 - **Coding-Agent MCP Server (`render-link mcp`):** JSON-RPC 2.0 stdio server exposing `pool_status`, `pool_watch`, `pool_run`, `pool_submit`, `pool_jobs`, `pool_logs`, `pool_wait`, `pool_cancel`, `pool_map`, and `pool_pipeline`.
