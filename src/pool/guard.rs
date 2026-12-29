@@ -1609,16 +1609,24 @@ impl GuardMonitor {
                     self.paused_runs.insert(victim.run_id.clone());
                     running[victim_idx].status = "paused".to_owned();
                     acted_now = true;
+                    let trigger = if free < self.policy.act_mib {
+                        format!(
+                            "{} had {} MiB free RAM (< {} MiB)",
+                            self.node, free, self.policy.act_mib
+                        )
+                    } else if high_psi {
+                        format!(
+                            "{} hit sustained memory pressure (PSI full avg10={:.2}, {} MiB free RAM)",
+                            self.node,
+                            pressure_full_avg10.unwrap_or(0.0),
+                            free
+                        )
+                    } else {
+                        format!("{} had {} MiB free RAM", self.node, free)
+                    };
                     let msg = format!(
-                        "Paused pool job `{}` (run {}, owner {}, priority {}, {} MiB RSS) because {} had {} MiB free RAM (< {} MiB)",
-                        victim.job,
-                        victim.run_id,
-                        victim.owner,
-                        victim.priority,
-                        victim.rss_mib,
-                        self.node,
-                        free,
-                        self.policy.act_mib
+                        "Paused pool job `{}` (run {}, owner {}, priority {}, {} MiB RSS) because {trigger}",
+                        victim.job, victim.run_id, victim.owner, victim.priority, victim.rss_mib,
                     );
                     self.last_action = Some(msg.clone());
                     self.last_action_ms = Some(now_ms());
@@ -2050,7 +2058,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
 /// for its live `GuardSnapshot`.
 pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnapshot> {
     let addr = format!("{device}:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&addr))
+    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to Render Link guard at {addr}"))?
         .with_context(|| format!("could not connect to Render Link guard at {addr}"))?;

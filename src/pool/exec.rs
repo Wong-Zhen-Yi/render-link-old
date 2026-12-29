@@ -849,21 +849,42 @@ pub(super) async fn admit_local_job(
                     });
                 }
                 Err(why) if Instant::now() >= deadline => {
-                    bail!("local load guard refused `{job_id}`: {why}");
+                    return Err(QueueTimeoutError(format!(
+                        "local load guard refused `{job_id}`: {why}"
+                    ))
+                    .into());
                 }
                 // A slot was free but the job does not fit yet. Each try reads
                 // every process, so don't take that from the job that is running.
                 Err(_) => retry = Duration::from_secs(1),
             }
         } else if Instant::now() >= deadline {
-            bail!(
+            return Err(QueueTimeoutError(format!(
                 "timed out after {wait_secs}s waiting for the {} lane or pool admission",
                 lane.name()
-            );
+            ))
+            .into());
         }
         tokio::time::sleep(retry).await;
     }
 }
+
+/// Typed error returned when waiting for a local lane lock, staging lock, or
+/// load-guard admission times out before the command starts (mapped to exit
+/// code `EXIT_QUEUE_TIMEOUT` = 75, `EX_TEMPFAIL`).
+#[derive(Debug)]
+pub struct QueueTimeoutError(pub String);
+
+impl std::fmt::Display for QueueTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for QueueTimeoutError {}
+
+/// Process exit code for a temporary pool queue/lock wait timeout (`EX_TEMPFAIL`).
+pub const EXIT_QUEUE_TIMEOUT: i32 = 75;
 
 /// Client-side per-job staging lock so concurrent runs/submits with the same
 /// `--job` never race while checking busy state and staging inputs.
@@ -903,7 +924,10 @@ impl LocalJobStageLock {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
-                        bail!("timed out waiting for local staging lock on job `{job_id}`");
+                        return Err(QueueTimeoutError(format!(
+                            "timed out waiting for local staging lock on job `{job_id}`"
+                        ))
+                        .into());
                     }
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }

@@ -1495,13 +1495,37 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         capture_output: false,
         command: args.command,
     };
-    let rep = exec::run_single(&cfg, opts).await?;
-    if args.json || args.dry_run {
-        println!("{}", serde_json::to_string_pretty(&rep)?);
-    } else if let Some(err) = &rep.error {
-        eprintln!("cl pool: `{}` on {}: {err}", rep.job, rep.target);
+    match exec::run_single(&cfg, opts).await {
+        Ok(rep) => {
+            if args.json || args.dry_run {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if let Some(err) = &rep.error {
+                eprintln!("rl: `{}` on {}: {err}", rep.job, rep.target);
+            }
+            Ok(rep.exit_code)
+        }
+        Err(err) => {
+            let busy = err.downcast_ref::<exec::QueueTimeoutError>().is_some();
+            let code = if busy { exec::EXIT_QUEUE_TIMEOUT } else { 1 };
+            if args.json || args.dry_run {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "timed_out": busy,
+                    "reason": if busy { "queue_timeout" } else { "error" },
+                    "exit_code": code,
+                    "error": format!("{err:#}"),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                eprintln!("[rl ERROR] {err:#}");
+                Ok(code)
+            } else if busy {
+                eprintln!("[rl ERROR] {err:#}");
+                Ok(code)
+            } else {
+                Err(err)
+            }
+        }
     }
-    Ok(rep.exit_code)
 }
 
 async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
@@ -1539,12 +1563,34 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         capture_output: true,
         command: args.command,
     };
-    let rep = jobs::submit(&cfg, opts).await?;
+    let rep = match jobs::submit(&cfg, opts).await {
+        Ok(rep) => rep,
+        Err(err) => {
+            let busy = err.downcast_ref::<exec::QueueTimeoutError>().is_some();
+            let code = if busy { exec::EXIT_QUEUE_TIMEOUT } else { 1 };
+            if args.json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "timed_out": busy,
+                    "reason": if busy { "queue_timeout" } else { "error" },
+                    "exit_code": code,
+                    "error": format!("{err:#}"),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                eprintln!("[rl ERROR] {err:#}");
+                return Ok(code);
+            } else if busy {
+                eprintln!("[rl ERROR] {err:#}");
+                return Ok(code);
+            }
+            return Err(err);
+        }
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     } else {
         println!(
-            "Submitted `{}` on {} (run_id={}, upload {:.1}s)\n  Logs:   cl pool logs {}\n  Wait:   {}\n  Cancel: cl pool cancel {}",
+            "Submitted `{}` on {} (run_id={}, upload {:.1}s)\n  Logs:   rl logs {}\n  Wait:   {}\n  Cancel: rl cancel {}",
             rep.job, rep.target, rep.run_id, rep.upload_s, rep.run_id, rep.wait_command, rep.run_id
         );
         if let Some(out) = &rep.out_dir {
