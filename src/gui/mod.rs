@@ -7,12 +7,13 @@ mod renders;
 mod task;
 mod theme;
 mod tray;
+mod updates;
 mod widgets;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anyhow::Result;
-use eframe::egui::{self, CornerRadius, RichText, Stroke, vec2};
+use eframe::egui;
 
 /// Whether a graphical display is configured on Linux.
 #[cfg(target_os = "linux")]
@@ -34,7 +35,7 @@ fn window_options() -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Render Link")
             .with_icon(tray::icon())
-            .with_inner_size([1040.0, 700.0])
+            .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([640.0, 460.0]),
         ..Default::default()
     }
@@ -87,52 +88,10 @@ impl eframe::App for Gui {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let active_count = self.renders.active_badge_count();
-
-        egui::Panel::top("render-link-header")
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::RAIL)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0, theme::LINE)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Render Link")
-                            .font(theme::semibold(16.0))
-                            .color(theme::TEXT),
-                    );
-                    ui.label(RichText::new(&self.local_name).small().color(theme::FAINT));
-                    if active_count > 0 {
-                        let badge = format!("{active_count} active");
-                        widgets::pill(ui, &badge, theme::ACCENT, theme::ACCENT_SOFT);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            self.desktop.borrow_mut().pool.show(ui, false);
-                        });
-                    });
-                });
-            });
-
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(12)),
-            )
+            .frame(egui::Frame::NONE.fill(theme::PANEL))
             .show(ui, |ui| {
-                let card_rect = ui.available_rect_before_wrap();
-                ui.painter().rect(
-                    card_rect,
-                    CornerRadius::same(10),
-                    theme::PANEL,
-                    Stroke::new(1.0, theme::LINE),
-                    egui::StrokeKind::Inside,
-                );
-                self.renders_well(ui, card_rect);
+                self.renders_well(ui, ui.available_rect_before_wrap())
             });
     }
 }

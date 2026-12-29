@@ -15,6 +15,7 @@
 mod dashboard;
 mod frames;
 mod timeline;
+mod workspace;
 
 use dashboard::{Page, Preferences};
 
@@ -290,6 +291,7 @@ impl ThumbCache {
 
 pub(super) struct RendersView {
     page: Page,
+    workspace: workspace::Workspace,
     preferences: Preferences,
     peers: Vec<dashboard::Peer>,
     config_error: Option<String>,
@@ -328,6 +330,7 @@ impl Default for RendersView {
     fn default() -> Self {
         Self {
             page: Page::default(),
+            workspace: workspace::Workspace::default(),
             preferences: Preferences::default(),
             peers: Vec::new(),
             config_error: None,
@@ -371,29 +374,6 @@ impl Default for RendersView {
 }
 
 impl RendersView {
-    /// Cached count of active pool jobs for the `Renders` tab badge.
-    /// Does zero work when the tab isn't open.
-    pub(super) fn active_badge_count(&self) -> usize {
-        let mut ids: HashSet<&str> = HashSet::new();
-        for snap in self.guards.values() {
-            for j in &snap.running {
-                ids.insert(j.run_id.as_str());
-            }
-            for w in &snap.waiting {
-                ids.insert(w.run_id.as_str());
-            }
-        }
-        for j in self
-            .local_jobs
-            .active
-            .iter()
-            .chain(self.remote_jobs.active.iter())
-        {
-            ids.insert(j.run_id.as_str());
-        }
-        ids.len()
-    }
-
     /// Drops GPU thumbnail textures and pending decodes.
     #[allow(dead_code)]
     pub(super) fn release_idle_resources(&mut self) {
@@ -705,7 +685,7 @@ impl Gui {
         });
     }
 
-    /// The Renders view, filling `rect` inside the Screen card.
+    /// Share one pool snapshot across the workspace and the selected view.
     pub(super) fn renders_well(&mut self, ui: &mut Ui, rect: Rect) {
         let ctx = ui.ctx().clone();
         self.refresh_renders(&ctx, false);
@@ -735,7 +715,10 @@ impl Gui {
             ctx.request_repaint_after(wake_in);
         }
 
-        let inner = rect.shrink2(vec2(14.0, 8.0));
+        let (inner, refresh) = self.workspace(ui, rect, &local_name, &active_jobs);
+        if refresh {
+            self.refresh_renders(&ctx, true);
+        }
         let mut ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
@@ -744,11 +727,9 @@ impl Gui {
         ui.set_clip_rect(inner.intersect(ui.clip_rect()));
         let ui = &mut ui;
 
-        if self.renders.navigation(ui) {
-            self.refresh_renders(&ctx, true);
-        }
         if self.renders.page == Page::Settings {
-            self.renders.settings(ui);
+            self.renders
+                .settings(ui, &mut self.desktop.borrow_mut().updates);
             return;
         }
         if let Some(error) = &self.renders.config_error {

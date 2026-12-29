@@ -156,6 +156,12 @@ impl RendersView {
             if response.clicked() {
                 self.selected_run = (!picked).then(|| job.run_id.clone());
                 if !picked {
+                    self.selected_node = self
+                        .peers
+                        .iter()
+                        .find(|p| self.on_node(&job.computer, &p.device))
+                        .map(|p| p.device.clone())
+                        .or_else(|| Some(local.to_owned()));
                     reveal = true;
                     self.open_jobs.insert(job.run_id.clone());
                 }

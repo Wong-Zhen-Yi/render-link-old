@@ -5,6 +5,7 @@ pub mod gui;
 pub mod mcp;
 pub mod pool;
 pub mod process;
+mod update;
 pub mod util;
 
 use anyhow::Result;

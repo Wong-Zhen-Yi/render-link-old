@@ -1996,6 +1996,8 @@ fn load_snapshot(admission: bool) -> GuardSnapshot {
 /// Runs the standalone Render Link load-guard loop together with a lightweight
 /// read-only HTTP snapshot server (`GET /guard` -> `GuardSnapshot` JSON).
 pub async fn run_daemon(port: u16) -> Result<()> {
+    let update = crate::update::GuardUpdate::new()?;
+    let mut poll = tokio::time::interval(Duration::from_secs(5));
     let shutdown = Arc::new(Notify::new());
     let guard_shutdown = shutdown.clone();
     let guard_task = tokio::spawn(run_guard_loop(guard_shutdown));
@@ -2005,11 +2007,18 @@ pub async fn run_daemon(port: u16) -> Result<()> {
         .with_context(|| format!("could not bind Render Link guard server on port {port}"))?;
     log::info!("Render Link load guard listening on 0.0.0.0:{port}");
 
-    loop {
+    let restart_gate = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 log::info!("Shutting down Render Link load guard");
-                break;
+                break None;
+            }
+            _ = poll.tick() => {
+                match update.ready() {
+                    Ok(Some(gate)) => break Some(gate),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("Guard restart deferred: {e:#}"),
+                }
             }
             accepted = listener.accept() => {
                 let Ok((mut stream, _addr)) = accepted else {
@@ -2047,10 +2056,14 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                 });
             }
         }
-    }
+    };
 
-    shutdown.notify_waiters();
+    shutdown.notify_one();
     let _ = guard_task.await;
+    drop(listener);
+    if let Some(_gate) = restart_gate {
+        crate::update::restart(&update.exe, &["guard", "--port", &port.to_string()])?;
+    }
     Ok(())
 }
 

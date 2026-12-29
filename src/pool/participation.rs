@@ -162,6 +162,17 @@ fn finishing(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Keep new launches out until both executables have been replaced.
+pub(crate) fn idle_gate() -> Result<Option<File>> {
+    let Some(gate) = try_admission_gate()? else {
+        return Ok(None);
+    };
+    if finishing(&root()?)? || super::jobs::has_live_local_jobs() {
+        return Ok(None);
+    }
+    Ok(Some(gate))
+}
+
 fn worker_path() -> Result<PathBuf> {
     Ok(super::home_dir()
         .context("missing home directory")?

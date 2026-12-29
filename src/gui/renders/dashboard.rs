@@ -12,7 +12,7 @@ pub(super) enum Page {
     Settings,
 }
 
-const PAGES: [(Page, &str, &str); 5] = [
+pub(super) const PAGES: [(Page, &str, &str); 5] = [
     (
         Page::Connections,
         "Connections",
@@ -88,62 +88,7 @@ impl RendersView {
         self.preferences.keep_tray
     }
 
-    pub(super) fn navigation(&mut self, ui: &mut Ui) -> bool {
-        let mut refresh = false;
-        ui.horizontal(|ui| {
-            let wide = ui.available_width() > 650.0;
-            ui.spacing_mut().item_spacing.x = if wide { 7.0 } else { 2.0 };
-            for (page, label, hint) in PAGES {
-                let selected = self.page == page;
-                let mut button = Button::new(label).kind(Kind::Ghost).height(33.0);
-                if wide {
-                    button = button.icon(match page {
-                        Page::Connections => Icon::Network,
-                        Page::Frames => Icon::Frames,
-                        Page::Timeline => Icon::Timeline,
-                        Page::Jobs => Icon::Terminal,
-                        Page::Settings => Icon::Gear,
-                    });
-                }
-                let response = ui.add(button).on_hover_text(hint);
-                if response.clicked() {
-                    self.page = page;
-                }
-                if selected || response.hovered() {
-                    ui.painter().line_segment(
-                        [response.rect.left_bottom(), response.rect.right_bottom()],
-                        Stroke::new(
-                            2.0,
-                            if selected {
-                                theme::ACCENT
-                            } else {
-                                theme::LINE_STRONG
-                            },
-                        ),
-                    );
-                }
-            }
-            if !matches!(self.page, Page::Settings | Page::Jobs) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    refresh = ui
-                        .add(Button::icon_only(Icon::Refresh, "Refresh pool"))
-                        .clicked();
-                    if self.fast_job.is_running() || self.remote_job.is_running() {
-                        ui.add(Spinner::default());
-                    } else if ui.available_width() > 110.0
-                        && let Some(time) = self.heard_fast
-                    {
-                        ui.weak(format!("Updated {}", ago(time.elapsed())));
-                    }
-                });
-            }
-        });
-        ui.separator();
-        ui.add_space(5.0);
-        refresh
-    }
-
-    pub(super) fn settings(&mut self, ui: &mut Ui) {
+    pub(super) fn settings(&mut self, ui: &mut Ui, updates: &mut crate::gui::updates::Updates) {
         egui::ScrollArea::vertical()
             .id_salt("settings")
             .show(ui, |ui| {
@@ -186,9 +131,12 @@ impl RendersView {
                 ));
                 ui.weak("Closing the app leaves the load guard and detached jobs running.");
                 ui.add_space(12.0);
-                if ui.add(Button::new("Restore defaults")).clicked() {
+                if ui.add(Button::new("Restore monitor defaults")).clicked() {
                     *prefs = Preferences::default();
                 }
+                ui.add_space(10.0);
+                ui.separator();
+                updates.show(ui);
             });
     }
 
@@ -247,7 +195,7 @@ impl RendersView {
             }
             y += spacing;
         }
-        let w = (canvas.width() * 0.36).clamp(184.0, 310.0);
+        let w = (canvas.width() * 0.36).clamp(174.0, 310.0);
         let size = vec2(w, 114.0);
         let origin = Rect::from_center_size(
             pos2(
@@ -441,6 +389,9 @@ impl RendersView {
             response.on_hover_text(format!("{name} · {summary}"));
         }
         ui.add_space(8.0);
+        if self.workspace.inspector {
+            return;
+        }
         let selected = self.selected_node.as_deref().unwrap_or(local);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
@@ -474,7 +425,7 @@ impl RendersView {
     }
 }
 
-fn guard_label(snap: Option<&GuardSnapshot>) -> (&'static str, Color32) {
+pub(super) fn guard_label(snap: Option<&GuardSnapshot>) -> (&'static str, Color32) {
     let Some(s) = snap else {
         return ("Guard unavailable", theme::FAINT);
     };

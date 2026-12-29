@@ -20,7 +20,7 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 
 ## Desktop and tray
 
-The monitor opens on **Connections**. Select a computer to see its load guard, memory, jobs, and detected processes. Link times measure guard requests, including address lookup. A missing response means guard data is unavailable.
+The monitor opens on **Connections**. Search the sidebar for a computer, or select it on the graph. The details panel shows the selected computer’s memory, GPU and current jobs. Use the panel buttons in the header to make more room for the graph or timeline. Narrow windows collapse the sidebar to icons and show details below the graph. Link times measure guard requests, including address lookup. A missing response means guard data is unavailable.
 
 - **Frames** groups numbered image files by job, output folder, prefix, and extension. Select a frame or follow the newest file. Gaps indicate numbers absent from the scan. The monitor indexes up to 512 recent outputs on this computer, including retrieved remote results.
 - **Timeline** compares queue and execution intervals across computers. Select a job to open its details. Records without enough timing data remain available in **Jobs**, alongside logs, cancellation controls, and the output browser.
@@ -29,6 +29,10 @@ The monitor opens on **Connections**. Select a computer to see its load guard, m
 By default, closing the monitor leaves the tray running and stops remote polling. Run `rl gui` again to reopen the same monitor. **Quit Render Link** exits the desktop app. The separate load guard, saved participation setting, and detached jobs are unaffected.
 
 The tray uses the Windows notification area, macOS menu bar, or a Linux StatusNotifierItem host. If a tray is unavailable, the monitor opens as a regular window and closing it exits the app. To start the tray at sign-in, add `render-link tray` to your desktop’s startup applications.
+
+## Software updates
+
+**Settings → Software updates** checks GitHub Releases through the signed-in GitHub CLI. Release builds check on startup and every six hours. Enable automatic installation to apply signed updates when local jobs have finished, or use **Check for updates** and **Install when idle**. See [setup and release signing](docs/updates.md).
 
 ## Compatibility
 

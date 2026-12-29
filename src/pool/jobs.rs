@@ -1945,7 +1945,7 @@ struct LocalLive {
     cancel_file: PathBuf,
 }
 
-pub(super) fn has_live_local_jobs() -> bool {
+pub(crate) fn has_live_local_jobs() -> bool {
     !local_live_jobs("cl-renders").is_empty()
 }
 

@@ -6,30 +6,30 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
 
-pub const BG: Color32 = Color32::from_rgb(15, 17, 19);
-pub const RAIL: Color32 = Color32::from_rgb(20, 22, 25);
-pub const PANEL: Color32 = Color32::from_rgb(24, 27, 31);
-pub const RAISED: Color32 = Color32::from_rgb(29, 32, 37);
-pub const HOVER: Color32 = Color32::from_rgb(37, 42, 49);
-pub const LINE: Color32 = Color32::from_rgb(38, 42, 48);
-pub const LINE_STRONG: Color32 = Color32::from_rgb(64, 71, 82);
+pub const BG: Color32 = Color32::from_rgb(19, 29, 39);
+pub const RAIL: Color32 = Color32::from_rgb(32, 46, 60);
+pub const PANEL: Color32 = Color32::from_rgb(24, 34, 45);
+pub const RAISED: Color32 = Color32::from_rgb(43, 54, 66);
+pub const HOVER: Color32 = Color32::from_rgb(45, 65, 83);
+pub const LINE: Color32 = Color32::from_rgb(45, 61, 76);
+pub const LINE_STRONG: Color32 = Color32::from_rgb(66, 83, 100);
 /// Interactive control boundaries (inputs, switches, inactive buttons) that
 /// meet WCAG 1.4.11 >= 3:1 non-text contrast against dark surfaces.
-pub const CONTROL_BORDER: Color32 = Color32::from_rgb(96, 105, 118);
-pub const TEXT: Color32 = Color32::from_rgb(231, 233, 236);
-pub const MUTED: Color32 = Color32::from_rgb(164, 171, 180);
-pub const FAINT: Color32 = Color32::from_rgb(138, 146, 156);
+pub const CONTROL_BORDER: Color32 = Color32::from_rgb(102, 122, 139);
+pub const TEXT: Color32 = Color32::from_rgb(234, 238, 245);
+pub const MUTED: Color32 = Color32::from_rgb(169, 183, 198);
+pub const FAINT: Color32 = Color32::from_rgb(147, 162, 178);
 /// Dimmer placeholder text for empty inputs so hints never look pre-filled.
 pub const PLACEHOLDER: Color32 = Color32::from_rgb(104, 112, 124);
 /// Used only for things that can be clicked. Status has its own colours.
-pub const ACCENT: Color32 = Color32::from_rgb(122, 167, 255);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(148, 186, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(107, 191, 251);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(154, 212, 255);
 pub const ACCENT_INK: Color32 = Color32::from_rgb(13, 22, 38);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(30, 39, 54);
-pub const SELECTED_FILL: Color32 = Color32::from_rgb(34, 50, 77);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(38, 61, 79);
+pub const SELECTED_FILL: Color32 = Color32::from_rgb(49, 76, 98);
 pub const SCRIM: Color32 = Color32::from_black_alpha(150);
-pub const GREEN: Color32 = Color32::from_rgb(95, 211, 148);
-pub const GREEN_SOFT: Color32 = Color32::from_rgb(29, 49, 42);
+pub const GREEN: Color32 = Color32::from_rgb(74, 219, 187);
+pub const GREEN_SOFT: Color32 = Color32::from_rgb(28, 62, 62);
 pub const AMBER: Color32 = Color32::from_rgb(242, 184, 75);
 pub const AMBER_SOFT: Color32 = Color32::from_rgb(51, 43, 29);
 pub const RED: Color32 = Color32::from_rgb(255, 122, 114);
@@ -54,9 +54,9 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.text_styles = [
-            (TextStyle::Heading, semibold(17.0)),
-            (TextStyle::Body, regular(13.0)),
-            (TextStyle::Button, regular(13.0)),
+            (TextStyle::Heading, semibold(16.0)),
+            (TextStyle::Body, regular(12.5)),
+            (TextStyle::Button, regular(12.5)),
             (TextStyle::Small, regular(11.5)),
             (TextStyle::Monospace, mono(12.0)),
         ]
@@ -82,7 +82,7 @@ pub fn apply(ctx: &egui::Context) {
         v.selection.bg_fill = Color32::from_rgb(44, 67, 104);
         v.selection.stroke = Stroke::new(1.0, ACCENT);
 
-        let radius = CornerRadius::same(7);
+        let radius = CornerRadius::same(5);
         let w = &mut v.widgets;
         for (state, fill, line) in [
             (&mut w.noninteractive, PANEL, LINE),
@@ -115,12 +115,12 @@ fn fonts(ctx: &egui::Context) {
             "/System/Library/Fonts/SFNS.ttf",
         ),
         (
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         ),
         (
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf",
         ),
         (
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",

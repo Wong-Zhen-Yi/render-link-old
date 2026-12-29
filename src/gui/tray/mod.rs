@@ -108,6 +108,7 @@ pub(super) fn icon() -> egui::IconData {
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) pool: PoolControl,
+    pub(super) updates: super::updates::Updates,
     instance: Option<Instance>,
     tray: Option<platform::Tray>,
     last: Option<MenuState>,
@@ -115,7 +116,12 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
-    fn poll(&mut self, ctx: &egui::Context) -> bool {
+    fn poll(&mut self, ctx: &egui::Context, visible: bool) -> bool {
+        self.updates.poll(ctx, visible);
+        if self.updates.restart.is_some() {
+            self.quit = true;
+            return false;
+        }
         self.pool.poll(ctx);
         let mut open = self.instance.as_ref().is_some_and(Instance::take_request);
         let Some(tray) = &mut self.tray else {
@@ -141,7 +147,7 @@ impl Desktop {
     }
 
     pub(super) fn monitor_logic(&mut self, ctx: &egui::Context) {
-        let open = self.poll(ctx);
+        let open = self.poll(ctx, true);
         if self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if open {
@@ -182,7 +188,7 @@ impl ApplicationHandler<UserEvent> for Idle {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let mut desktop = self.desktop.borrow_mut();
-        self.open |= desktop.poll(&self.ctx);
+        self.open |= desktop.poll(&self.ctx, false);
         if self.open || desktop.quit {
             event_loop.exit();
         } else {
@@ -206,6 +212,7 @@ pub(super) fn run(open: bool) -> Result<()> {
     };
     let desktop = Rc::new(RefCell::new(Desktop {
         instance,
+        updates: super::updates::Updates::load(),
         ..Default::default()
     }));
     let mut events = EventLoop::<UserEvent>::with_user_event().build()?;
@@ -231,6 +238,13 @@ pub(super) fn run(open: bool) -> Result<()> {
         if state.quit || state.tray.is_none() {
             break;
         }
+    }
+    let restart = desktop.borrow_mut().updates.restart.take();
+    if let Some((exe, visible)) = restart {
+        drop(idle);
+        drop(desktop);
+        drop(events);
+        crate::update::restart(&exe, &[if visible { "gui" } else { "tray" }])?;
     }
     Ok(())
 }
