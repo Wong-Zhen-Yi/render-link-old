@@ -2057,7 +2057,10 @@ pub async fn run_daemon(port: u16) -> Result<()> {
 /// Queries a remote machine's Render Link guard HTTP endpoint (`GET /guard`)
 /// for its live `GuardSnapshot`.
 pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnapshot> {
-    let addr = format!("{device}:{port}");
+    let host = super::resolve_device_address(device)
+        .await
+        .unwrap_or_else(|| device.to_owned());
+    let addr = format!("{host}:{port}");
     let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to Render Link guard at {addr}"))?

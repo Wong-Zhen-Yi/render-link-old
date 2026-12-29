@@ -930,6 +930,8 @@ fn is_worker_device(workers: &[WorkerConfig], name: &str) -> bool {
 struct DeviceEntry {
     name: String,
     #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
     path: String,
     #[serde(default, alias = "computer_link")]
     app: Option<String>,
@@ -996,7 +998,58 @@ async fn query_cl_devices() -> Option<Vec<DeviceEntry>> {
     if !out.status.success() {
         return None;
     }
-    parse_cl_devices_json(&out.stdout)
+    let devices = parse_cl_devices_json(&out.stdout)?;
+    cache_device_addresses(&devices);
+    Some(devices)
+}
+
+type AddrCache = (std::time::Instant, HashMap<String, String>);
+
+fn addr_cache() -> &'static std::sync::Mutex<Option<AddrCache>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AddrCache>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn cache_device_addresses(devices: &[DeviceEntry]) {
+    let mut map = HashMap::new();
+    for d in devices {
+        if let Some(addr) = d
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            map.insert(hint_key(&d.name), addr.to_owned());
+        }
+    }
+    if !map.is_empty()
+        && let Ok(mut guard) = addr_cache().lock()
+    {
+        *guard = Some((std::time::Instant::now(), map));
+    }
+}
+
+/// Resolves a Computer Link device name (e.g. `room-pc`) to its Tailscale IP
+/// address using a 60-second cache backed by `cl devices --json`.
+pub(crate) async fn resolve_device_address(device: &str) -> Option<String> {
+    if device.parse::<std::net::IpAddr>().is_ok() {
+        return Some(device.to_owned());
+    }
+    let key = hint_key(device);
+    if let Ok(guard) = addr_cache().lock()
+        && let Some((ts, map)) = guard.as_ref()
+        && ts.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return map.get(&key).cloned();
+    }
+    let devices = query_cl_devices().await?;
+    devices
+        .into_iter()
+        .find(|d| hint_key(&d.name) == key)
+        .and_then(|d| d.address)
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
 }
 
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
@@ -1978,6 +2031,7 @@ mod tests {
     fn device(name: &str, path: &str, app: Option<&str>, commit: Option<&str>) -> DeviceEntry {
         DeviceEntry {
             name: name.into(),
+            address: None,
             path: path.into(),
             app: app.map(str::to_owned),
             commit: commit.map(str::to_owned),
