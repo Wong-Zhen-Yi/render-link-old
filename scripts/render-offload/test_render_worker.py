@@ -887,5 +887,39 @@ class BlenderDelegationTest(WorkerTestCase):
         self.assertEqual(json.loads(single.stdout)["target"], "local")
 
 
+class SimpleScopeAndMacOptimizationTest(WorkerTestCase):
+    def test_simple_only_scope_accepts_simple_and_rejects_heavy_jobs(self):
+        w = self.w
+        w.ALTERRA_DIR.mkdir(parents=True, exist_ok=True)
+        (w.ALTERRA_DIR / "pool-participation.json").write_text(
+            json.dumps({"enabled": True, "generation": 1, "job_scope": "simple_only"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(w.pool_job_scope(), "simple_only")
+        self.assertIsNone(w.check_simple_job({}, "test"))
+        self.assertIsNone(w.check_simple_job({}, "encode"))
+        self.assertIsNone(w.check_simple_job({}, "build"))
+        self.assertIsNone(w.check_simple_job({"reserved_ram_mib": 1536, "reserved_vram_mib": 1024}, "render"))
+        self.assertIsNotNone(w.check_simple_job({}, "render"))
+        self.assertIsNotNone(w.check_simple_job({}, "llm"))
+        self.assertIsNotNone(w.check_simple_job({}, "unreal"))
+        self.assertIsNotNone(w.check_simple_job({"whole_gpu": True}, "compute"))
+        self.assertIsNotNone(w.check_simple_job({"reserved_ram_mib": 4096}, "compute"))
+        with self.assertRaises(SystemExit) as ctx:
+            w.require_job_scope({}, "render")
+        self.assertIn("only accepts simple jobs", str(ctx.exception))
+
+    def test_mac_background_command_applies_io_throttle_and_thread_cap(self):
+        w = self.w
+        with mock.patch.object(w, "mac_background_threads", return_value=4):
+            cmd = w.mac_background_command(["blender", "-b", "scene.blend", "-f", "1"], False, 4096)
+        self.assertEqual(
+            cmd[:8],
+            ["/usr/sbin/taskpolicy", "-b", "-c", "utility", "-d", "throttle", "-m", "4096"],
+        )
+        self.assertIn("--threads", cmd)
+        self.assertEqual(cmd[cmd.index("--threads") + 1], "4")
+
+
 if __name__ == "__main__":
     unittest.main()

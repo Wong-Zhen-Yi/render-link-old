@@ -588,9 +588,16 @@ pub(super) fn missing_program_error(prog: &str, cwd: &Path) -> Option<String> {
             .ok()
             .filter(|_| cfg!(windows))
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|paths| std::env::split_paths(&paths).collect())
             .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        for extra in crate::util::MACOS_EXTRA_PATH_DIRS {
+            let dir = PathBuf::from(extra);
+            if dir.is_dir() && !path_dirs.iter().any(|p| p == &dir) {
+                path_dirs.push(dir);
+            }
+        }
         beside_exe.iter().chain(path_dirs.iter()).any(|dir| {
             exts.iter()
                 .any(|ext| dir.join(format!("{prog}{ext}")).is_file())
@@ -776,6 +783,13 @@ pub(super) async fn admit_local_job(
 ) -> Result<LocalAdmission> {
     participation::check(generation)?;
     let is_unreal = is_unreal_job(kind, argv);
+    guard::accepts_job_scope(
+        &crate::util::local_hostname(),
+        participation::job_scope(),
+        res,
+        is_unreal,
+    )
+    .map_err(anyhow::Error::msg)?;
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let policy = guard::GuardPolicy::for_machine(local_memory_mib().0);
     let lane = LocalLane::for_job(lock, res, policy.max_heavy_jobs);
@@ -814,6 +828,13 @@ pub(super) async fn admit_local_job(
     loop {
         let mut retry = Duration::from_millis(200);
         participation::check(generation)?;
+        guard::accepts_job_scope(
+            &crate::util::local_hostname(),
+            participation::job_scope(),
+            res,
+            is_unreal,
+        )
+        .map_err(anyhow::Error::msg)?;
         if cancel_file.is_some_and(Path::exists) {
             bail!("canceled while waiting for local load guard admission");
         }
@@ -986,8 +1007,18 @@ pub(super) async fn pick_target_worker(
     opts: &RunOptions,
 ) -> Result<Option<WorkerConfig>> {
     let req = opts.target.trim();
+    let kind = infer_kind(&opts.command, opts.kind.as_deref());
+    let is_unreal = is_unreal_job(&kind, &opts.command);
     if is_local_target(req) {
         participation::generation()?;
+        let res = job_resources_for(opts, local_memory_mib().0);
+        guard::accepts_job_scope(
+            &crate::util::local_hostname(),
+            participation::job_scope(),
+            &res,
+            is_unreal,
+        )
+        .map_err(anyhow::Error::msg)?;
         return Ok(None);
     }
     if cfg.is_excluded(req) {
@@ -1004,29 +1035,35 @@ pub(super) async fn pick_target_worker(
             node.error.as_deref().unwrap_or("offline")
         );
         ensure!(node.pool_enabled, "{req} is out of the compute pool");
+        let res = job_resources_for(opts, node.ram_total_mib);
+        guard::accepts_job_scope(&node.name, node.job_scope, &res, is_unreal)
+            .map_err(anyhow::Error::msg)?;
         return Ok(Some(w));
     }
 
-    // Auto selection: evaluate free RAM, reserved RAM/VRAM, whole-GPU
-    // exclusivity, and guard hold state across both PCs. Prefer an online
-    // remote peer with headroom; spill to local only when local has headroom
-    // and is not busy or holding.
+    // Auto selection: evaluate free RAM, reserved RAM/VRAM, job scope,
+    // whole-GPU exclusivity, and guard hold state across all nodes. Prefer an
+    // online remote peer with headroom; spill to local only when local accepts
+    // the job scope, has headroom, and is not busy or holding.
     let status = gather_for(cfg, required_tool(&opts.command), opts.via).await;
-    let kind = infer_kind(&opts.command, opts.kind.as_deref());
-    let is_unreal = is_unreal_job(&kind, &opts.command);
     let remote_only_auto = is_remote_only_in_auto(opts.kind.as_deref(), &kind, &opts.command)
         && status.local.ram_total_mib.unwrap_or(16_384) <= 18_432;
 
     let mut fallback_remote: Option<WorkerConfig> = None;
     let mut best_admitted: Option<(u64, WorkerConfig)> = None;
+    let mut scope_rejected_remotes: Vec<String> = Vec::new();
     for node in &status.remotes {
         let Some(w) = cfg.eligible_worker(node) else {
             continue;
         };
+        let res = job_resources_for(opts, node.ram_total_mib);
+        if let Err(why) = guard::accepts_job_scope(&node.name, node.job_scope, &res, is_unreal) {
+            scope_rejected_remotes.push(why);
+            continue;
+        }
         if fallback_remote.is_none() {
             fallback_remote = Some(w.clone());
         }
-        let res = job_resources_for(opts, node.ram_total_mib);
         if let Some(gs) = &node.guard
             && guard::can_admit(gs, &res, is_unreal).is_err()
         {
@@ -1060,6 +1097,12 @@ pub(super) async fn pick_target_worker(
         if let Some(w) = fallback_remote {
             return Ok(Some(w));
         }
+        if !scope_rejected_remotes.is_empty() {
+            bail!(
+                "no eligible remote worker for this {kind} job: {}",
+                scope_rejected_remotes.join("; ")
+            );
+        }
         bail!(
             "no online remote pool worker is available for this {kind} job (auto-routing refuses \
              to fall back to this low-memory machine; wait for a remote worker or pass \
@@ -1068,6 +1111,12 @@ pub(super) async fn pick_target_worker(
     }
 
     let local_res = job_resources_for(opts, status.local.ram_total_mib);
+    let local_scope_res = guard::accepts_job_scope(
+        &status.local.device,
+        status.local.job_scope,
+        &local_res,
+        is_unreal,
+    );
     let local_eff_free = status
         .local
         .guard
@@ -1075,11 +1124,12 @@ pub(super) async fn pick_target_worker(
         .and_then(|g| g.effective_ram_free_mib)
         .or(status.local.ram_free_mib)
         .unwrap_or(0);
-    let local_admitted = status
-        .local
-        .guard
-        .as_ref()
-        .is_none_or(|g| guard::can_admit(g, &local_res, is_unreal).is_ok());
+    let local_admitted = local_scope_res.is_ok()
+        && status
+            .local
+            .guard
+            .as_ref()
+            .is_none_or(|g| guard::can_admit(g, &local_res, is_unreal).is_ok());
     if status.local.pool_enabled
         && !local_lane_busy(&status.local, opts.lock, &local_res)
         && local_admitted
@@ -1094,6 +1144,7 @@ pub(super) async fn pick_target_worker(
         status.local.pool_enabled,
         "No eligible worker. This computer is out of the compute pool"
     );
+    local_scope_res.map_err(anyhow::Error::msg)?;
     Ok(None)
 }
 
@@ -1242,6 +1293,7 @@ async fn run_local_task(
         .env("QT_QPA_PLATFORM", "offscreen")
         .env("NO_AT_BRIDGE", "1")
         .stdin(Stdio::null());
+    guard::apply_platform_job_env(&mut cmd, &opts.env);
     for (k, v) in &opts.env {
         cmd.env(k, expand(v));
     }
@@ -2095,9 +2147,15 @@ pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
 
     let started = Instant::now();
     let status = gather_for(&selected, required_tool(&opts.command), opts.via).await;
+    let map_kind = infer_kind(&opts.command, opts.kind.as_deref());
+    let map_is_unreal = is_unreal_job(&map_kind, &opts.command);
     let mut remote_workers: Vec<(WorkerConfig, usize)> = Vec::new();
     for node in &status.remotes {
         if let Some(w) = selected.eligible_worker(node) {
+            let res = job_resources_for(&opts, node.ram_total_mib);
+            if guard::accepts_job_scope(&node.name, node.job_scope, &res, map_is_unreal).is_err() {
+                continue;
+            }
             let slots = if plan.resources.whole_gpu {
                 1
             } else if matches!(opts.lock, LockMode::Cpu | LockMode::None) {
@@ -2110,8 +2168,17 @@ pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
     }
 
     let local_node = &status.local;
-    let mut use_local =
-        local_node.pool_enabled && allow_local && (total_chunks > 1 || remote_workers.is_empty());
+    let local_res = job_resources_for(&opts, local_node.ram_total_mib);
+    let local_scope_ok = guard::accepts_job_scope(
+        &local_node.device,
+        local_node.job_scope,
+        &local_res,
+        map_is_unreal,
+    );
+    let mut use_local = local_node.pool_enabled
+        && allow_local
+        && local_scope_ok.is_ok()
+        && (total_chunks > 1 || remote_workers.is_empty());
     if use_local
         && !pinned_local
         && let Some(free_mib) = local_node.ram_free_mib
@@ -2122,6 +2189,9 @@ pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
             opts.local_min_free_mib
         );
         use_local = false;
+    }
+    if pinned_local {
+        local_scope_ok.map_err(anyhow::Error::msg)?;
     }
     ensure!(
         !remote_workers.is_empty() || use_local,

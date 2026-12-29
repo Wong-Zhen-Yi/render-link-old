@@ -5,18 +5,58 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use super::workloads::SimpleJobLimits;
+
+/// Which pool jobs this computer accepts while participating in the compute pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobScope {
+    /// Accept any pool job that fits within load-guard RAM/VRAM limits.
+    #[default]
+    All,
+    /// Accept only simple jobs (<= 2,560 MiB RAM, <= 1,536 MiB VRAM, no whole-GPU, no Unreal).
+    SimpleOnly,
+}
+
+impl JobScope {
+    pub fn as_cli_arg(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::SimpleOnly => "simple",
+        }
+    }
+
+    pub fn is_simple_only(self) -> bool {
+        matches!(self, Self::SimpleOnly)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "any" | "full" => Ok(Self::All),
+            "simple" | "simple_only" | "simple-only" | "light" => Ok(Self::SimpleOnly),
+            other => bail!("invalid job scope `{other}`: use `all` or `simple`"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct State {
     enabled: bool,
     generation: u64,
+    #[serde(default)]
+    job_scope: JobScope,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Status {
     pub enabled: bool,
+    #[serde(default)]
+    pub job_scope: JobScope,
+    #[serde(default)]
+    pub simple_limits: SimpleJobLimits,
     pub finishing: bool,
     pub worker_update_required: bool,
 }
@@ -35,6 +75,7 @@ fn read(dir: &Path) -> Result<State> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(State {
             enabled: true,
             generation: 0,
+            job_scope: JobScope::All,
         }),
         Err(e) => Err(e.into()),
     }
@@ -71,6 +112,13 @@ pub fn enabled() -> bool {
     generation().is_ok()
 }
 
+pub fn job_scope() -> JobScope {
+    root()
+        .and_then(|dir| read(&dir))
+        .map(|state| state.job_scope)
+        .unwrap_or_default()
+}
+
 pub fn generation() -> Result<u64> {
     let state = read(&root()?)?;
     ensure!(state.enabled, "This computer is out of the compute pool");
@@ -86,15 +134,23 @@ pub(super) fn check(expected: u64) -> Result<()> {
 }
 
 pub fn set(enabled: bool) -> Result<()> {
-    set_in(&root()?, enabled)
+    set_state_in(&root()?, Some(enabled), None)
+}
+
+pub fn set_job_scope(scope: JobScope) -> Result<()> {
+    set_state_in(&root()?, None, Some(scope))
+}
+
+pub fn set_state(enabled: Option<bool>, scope: Option<JobScope>) -> Result<()> {
+    set_state_in(&root()?, enabled, scope)
 }
 
 // Use the configured SSH transport even when the target is out of the pool.
 // The guard is read-only, and a queued job couldn't turn its own worker back on.
-fn remote_command(
+fn remote_participation_command(
     cfg: &super::PoolConfig,
     device: &str,
-    enabled: bool,
+    subargs: &str,
 ) -> Result<tokio::process::Command> {
     let worker = cfg
         .workers
@@ -113,7 +169,6 @@ fn remote_command(
         "Invalid remote computer"
     );
     let via = crate::util::Route::from_arg(&cfg.default_via)?;
-    let state = if enabled { "on" } else { "off" };
     let (shell, exe) = if worker.os.eq_ignore_ascii_case("windows") {
         ("cmd", r#""%USERPROFILE%\.local\bin\rl.exe""#)
     } else {
@@ -129,13 +184,23 @@ fn remote_command(
         shell,
         &worker.device,
     ])
-    .arg(format!("{exe} participation {state}"))
+    .arg(format!("{exe} participation {subargs}"))
     .stdin(std::process::Stdio::null());
     Ok(cmd)
 }
 
+#[cfg(test)]
+fn remote_command(
+    cfg: &super::PoolConfig,
+    device: &str,
+    enabled: bool,
+) -> Result<tokio::process::Command> {
+    remote_participation_command(cfg, device, if enabled { "on" } else { "off" })
+}
+
 pub(crate) async fn set_remote(device: &str, enabled: bool) -> Result<Status> {
-    let mut cmd = remote_command(&super::PoolConfig::load()?, device, enabled)?;
+    let subargs = if enabled { "on" } else { "off" };
+    let mut cmd = remote_participation_command(&super::PoolConfig::load()?, device, subargs)?;
     let output = super::run_command_output(&mut cmd, Some(std::time::Duration::from_secs(15)))
         .await
         .context("Could not run Computer Link")?;
@@ -154,15 +219,53 @@ pub(crate) async fn set_remote(device: &str, enabled: bool) -> Result<Status> {
     Ok(status)
 }
 
+pub(crate) async fn set_remote_scope(device: &str, scope: JobScope) -> Result<Status> {
+    let subargs = format!("--scope {}", scope.as_cli_arg());
+    let mut cmd = remote_participation_command(&super::PoolConfig::load()?, device, &subargs)?;
+    let output = super::run_command_output(&mut cmd, Some(std::time::Duration::from_secs(15)))
+        .await
+        .context("Could not run Computer Link")?;
+    ensure!(
+        output.status.success(),
+        "Computer Link failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let status: Status =
+        serde_json::from_slice(&output.stdout).context("Unexpected response from Render Link")?;
+    ensure!(
+        status.job_scope == scope,
+        "Computer reported a different job scope setting"
+    );
+    Ok(status)
+}
+
+#[cfg(test)]
 fn set_in(dir: &Path, enabled: bool) -> Result<()> {
+    set_state_in(dir, Some(enabled), None)
+}
+
+fn set_state_in(dir: &Path, enabled: Option<bool>, scope: Option<JobScope>) -> Result<()> {
     let _gate = gate(dir)?;
     let mut state = read(dir)?;
-    if state.enabled != enabled {
+    let mut changed = false;
+    if let Some(enabled) = enabled
+        && state.enabled != enabled
+    {
         state.enabled = enabled;
         state.generation = state
             .generation
             .checked_add(1)
             .context("invalid pool generation")?;
+        changed = true;
+    }
+    if let Some(scope) = scope
+        && state.job_scope != scope
+    {
+        state.job_scope = scope;
+        changed = true;
+    }
+    if changed {
         crate::util::atomic_write(&dir.join("pool-participation.json"), |file| {
             serde_json::to_writer(&mut *file, &state)?;
             file.sync_all()?;
@@ -249,7 +352,7 @@ fn needs_update(worker: &Path) -> Result<bool> {
         Ok(text) => Ok(!text.lines().any(|line| {
             line.strip_prefix("POOL_PARTICIPATION_VERSION = ")
                 .and_then(|version| version.trim().parse::<u32>().ok())
-                .is_some_and(|version| version >= 2)
+                .is_some_and(|version| version >= 3)
         })),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
@@ -295,8 +398,11 @@ pub fn status() -> Result<Status> {
     } else {
         None
     };
+    let state = read(&dir)?;
     Ok(Status {
-        enabled: read(&dir)?.enabled,
+        enabled: state.enabled,
+        job_scope: state.job_scope,
+        simple_limits: SimpleJobLimits::DEFAULT,
         finishing: finishing(&dir)?,
         worker_update_required,
     })
@@ -355,17 +461,36 @@ mod tests {
     }
 
     #[test]
-    fn offer_queue_update_for_v1_workers_without_downgrading_newer_ones() -> Result<()> {
+    fn offer_queue_update_for_older_workers_without_downgrading_newer_ones() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let worker = dir.path().join("render-worker.py");
         assert!(!needs_update(&worker)?);
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             fs::write(
                 &worker,
                 format!("POOL_PARTICIPATION_VERSION = {version}\r\n"),
             )?;
-            assert_eq!(needs_update(&worker)?, version < 2);
+            assert_eq!(needs_update(&worker)?, version < 3);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn job_scope_updates_preserve_generation_and_participation_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(read(dir.path())?.job_scope, JobScope::All);
+        set_state_in(dir.path(), Some(false), None)?;
+        let gen_after_off = read(dir.path())?.generation;
+        set_state_in(dir.path(), None, Some(JobScope::SimpleOnly))?;
+        let state = read(dir.path())?;
+        assert!(!state.enabled);
+        assert_eq!(state.generation, gen_after_off);
+        assert_eq!(state.job_scope, JobScope::SimpleOnly);
+        set_state_in(dir.path(), Some(true), None)?;
+        let state = read(dir.path())?;
+        assert!(state.enabled);
+        assert_eq!(state.generation, gen_after_off + 1);
+        assert_eq!(state.job_scope, JobScope::SimpleOnly);
         Ok(())
     }
 

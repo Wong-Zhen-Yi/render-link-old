@@ -112,7 +112,11 @@ fn default_staging_root() -> String {
     "cl-renders".to_owned()
 }
 fn default_local_min_ram() -> u64 {
-    5120
+    if cfg!(target_os = "macos") {
+        3584
+    } else {
+        5120
+    }
 }
 
 impl PoolConfig {
@@ -166,7 +170,7 @@ impl PoolConfig {
             version: 1,
             default_via: "auto".to_owned(),
             remote_staging_root: "cl-renders".to_owned(),
-            local_min_free_mib: 5120,
+            local_min_free_mib: default_local_min_ram(),
             mount_local: detect_local_mount(),
             excluded: Vec::new(),
             workers: Vec::new(),
@@ -310,6 +314,8 @@ pub(super) fn hide_window(cmd: &mut Command) {
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeStatus {
     pub pool_enabled: bool,
+    #[serde(default)]
+    pub job_scope: participation::JobScope,
     pub name: String,
     pub device: String,
     pub os: String,
@@ -483,6 +489,7 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
 
     NodeStatus {
         pool_enabled: snap.pool_enabled != Some(false),
+        job_scope: snap.job_scope.unwrap_or_default(),
         name: "local".to_owned(),
         device: host,
         os: std::env::consts::OS.to_owned(),
@@ -745,8 +752,18 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
                     && doc["renderers"][*name].as_str().is_none()
             })
             .map(|name| format!("worker is missing {name}"));
+        let job_scope = remote_guard
+            .as_ref()
+            .and_then(|gs| gs.job_scope)
+            .or_else(|| {
+                doc.get("job_scope")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| participation::JobScope::parse(s).ok())
+            })
+            .unwrap_or_default();
         return NodeStatus {
             pool_enabled,
+            job_scope,
             name: worker.name.clone(),
             device: worker.device.clone(),
             os: doc
@@ -810,6 +827,7 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
 fn node_without_readings(worker: &WorkerConfig, online: bool, error: Option<String>) -> NodeStatus {
     NodeStatus {
         pool_enabled: online && error.is_none(),
+        job_scope: participation::JobScope::All,
         name: worker.name.clone(),
         device: worker.device.clone(),
         os: worker.os.clone(),
@@ -848,6 +866,7 @@ fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatu
     let busy = gs.heavy_lock_held || gs.running.iter().any(|j| !is_cpu_lane(&j.lane));
     NodeStatus {
         pool_enabled: gs.pool_enabled != Some(false),
+        job_scope: gs.job_scope.unwrap_or_default(),
         name: worker.name.clone(),
         device: worker.device.clone(),
         os: gs.os.clone(),
@@ -1142,10 +1161,13 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Join or leave the compute pool, or show the current setting.
+    /// Join or leave the compute pool, limit it to simple jobs, or show the current setting.
     Participation {
-        #[arg(value_parser = ["on", "off"])]
+        #[arg(value_parser = ["on", "off", "simple", "all"])]
         state: Option<String>,
+        /// Restrict accepted pool jobs without changing on/off state (`all` or `simple`).
+        #[arg(long, value_parser = ["all", "simple"])]
+        scope: Option<String>,
     },
     /// Supervise a staged command on a Unix peer without the Python worker.
     #[command(hide = true)]
@@ -1512,19 +1534,51 @@ fn parse_env_pairs(pairs: &[String]) -> Result<HashMap<String, String>> {
 
 pub async fn main(command: PoolCommand) -> Result<i32> {
     match command {
-        PoolCommand::Participation { state } => {
-            if let Some(value) = state {
-                participation::set(value == "on")?;
+        PoolCommand::Participation { state, scope } => {
+            let explicit_scope = scope
+                .as_deref()
+                .map(participation::JobScope::parse)
+                .transpose()?;
+            let (enabled, scope) = match state.as_deref() {
+                Some("on") => (Some(true), explicit_scope),
+                Some("off") => (Some(false), explicit_scope),
+                Some("simple") => (Some(true), Some(participation::JobScope::SimpleOnly)),
+                Some("all") => (Some(true), Some(participation::JobScope::All)),
+                _ => (None, explicit_scope),
+            };
+            if enabled.is_some() || scope.is_some() {
+                participation::set_state(enabled, scope)?;
             }
             println!("{}", serde_json::to_string(&participation::status()?)?);
             Ok(0)
         }
         PoolCommand::WorkerExec { command } => {
             let generation = participation::generation()?;
+            let kind = workloads::infer_kind(&command, None);
+            let is_unreal = workloads::is_unreal_job(&kind, &command);
+            let res = guard::JobResources::defaults_for(
+                &kind,
+                &command,
+                local_memory_mib().0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
+            guard::accepts_job_scope(
+                &crate::util::local_hostname(),
+                participation::job_scope(),
+                &res,
+                is_unreal,
+            )
+            .map_err(anyhow::Error::msg)?;
             let (program, args) = guard::wrap_memory_limited_command(&command, None, "worker");
-            let (mut child, _running) = participation::launch(generation, || {
-                Ok(Command::new(program).args(args).spawn()?)
-            })?;
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            guard::apply_platform_job_env(&mut cmd, &HashMap::new());
+            let (mut child, _running) = participation::launch(generation, || Ok(cmd.spawn()?))?;
             Ok(child.wait().await?.code().unwrap_or(1))
         }
         PoolCommand::Devices { json } => crate::cli::devices(json).await,
@@ -1599,6 +1653,11 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
     }
     println!();
     for node in std::iter::once(&st.local).chain(st.remotes.iter()) {
+        let scope_tag = if node.pool_enabled && node.job_scope.is_simple_only() {
+            " · SIMPLE ONLY"
+        } else {
+            ""
+        };
         let state = if !node.online {
             "OFFLINE".to_owned()
         } else if node.error.is_some() {
@@ -1607,16 +1666,16 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
             "POOL OFF".to_owned()
         } else if node.busy {
             format!(
-                "BUSY (cpu {}/{})",
+                "BUSY (cpu {}/{}){scope_tag}",
                 node.cpu_slots_used, node.cpu_slots_total
             )
         } else if node.cpu_slots_used > 0 {
             format!(
-                "READY (cpu {}/{})",
+                "READY (cpu {}/{}){scope_tag}",
                 node.cpu_slots_used, node.cpu_slots_total
             )
         } else {
-            "READY".to_owned()
+            format!("READY{scope_tag}")
         };
         let ram = match (node.ram_free_mib, node.ram_total_mib) {
             (Some(f), Some(t)) => format!("{f}/{t} MiB RAM free"),

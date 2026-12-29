@@ -764,24 +764,64 @@ def read_queued_jobs() -> list[dict]:
     return queued
 
 
-# Version 2 supports priority handoff and whole-GPU acquisition without
-# holding a partial set of locks. Older controllers also read this marker.
-POOL_PARTICIPATION_VERSION = 2
+# Version 3 adds quantified simple-jobs-only job_scope enforcement alongside
+# priority handoff and whole-GPU acquisition. Older controllers also read this marker.
+POOL_PARTICIPATION_VERSION = 3
+
+SIMPLE_MAX_RAM_MIB = 2560
+SIMPLE_MAX_VRAM_MIB = 1536
+
+# Mirrors src/pool/workloads.rs defaults so legacy clients that omit explicit
+# reservations are still evaluated accurately under simple-only mode.
+WORKLOAD_DEFAULTS: dict[str, tuple[int, int]] = {
+    "bob": (2048, 0),
+    "mesh": (2048, 0),
+    "rig": (4096, 0),
+    "motion": (2048, 0),
+    "render": (2560, 3500),
+    "blender": (2560, 3500),
+    "bake": (2560, 3500),
+    "unreal-build": (3072, 0),
+    "unreal-headless": (5120, 0),
+    "unreal": (6144, 4000),
+    "llm": (4096, 6144),
+    "voice": (4096, 4096),
+    "audio": (2048, 0),
+    "encode": (1024, 1500),
+    "media": (1024, 1500),
+    "build": (2560, 0),
+    "cargo": (2560, 0),
+    "test": (1024, 0),
+    "compute": (1024, 0),
+}
+
+
+def _read_participation_state() -> dict | None:
+    try:
+        state = json.loads((ALTERRA_DIR / "pool-participation.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"enabled": True, "generation": 0, "job_scope": "all"}
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
 
 
 def pool_generation() -> int | None:
     """Missing means an existing installation. Invalid or unreadable means closed."""
-    try:
-        state = json.loads((ALTERRA_DIR / "pool-participation.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return 0
-    except (OSError, ValueError):
-        return None
-    if isinstance(state, dict) and state.get("enabled") is True:
+    state = _read_participation_state()
+    if state is not None and state.get("enabled") is True:
         generation = state.get("generation")
         if type(generation) is int and 0 <= generation < 2**64:
             return generation
     return None
+
+
+def pool_job_scope() -> str:
+    """Returns 'simple_only' when restricted to simple jobs, otherwise 'all'."""
+    state = _read_participation_state()
+    if state is not None and str(state.get("job_scope") or "").strip().lower() in ("simple_only", "simple"):
+        return "simple_only"
+    return "all"
 
 
 def require_pool(expected: int | None = None) -> int:
@@ -789,6 +829,31 @@ def require_pool(expected: int | None = None) -> int:
     if generation is None or (expected is not None and expected != generation):
         raise SystemExit("Compute pool is off or was switched off while this job was waiting")
     return generation
+
+
+def check_simple_job(spec: dict, kind: str) -> str | None:
+    """Returns an error string if the job exceeds quantified simple-job limits."""
+    low_kind = str(kind or "compute").strip().lower()
+    if low_kind in ("unreal", "unreal-build", "unreal-headless"):
+        return "Unreal Engine jobs are excluded in simple-only mode"
+    if bool(spec.get("whole_gpu", False)):
+        return "whole-GPU jobs are excluded in simple-only mode"
+    def_ram, def_vram = WORKLOAD_DEFAULTS.get(low_kind, (1024, 0))
+    ram = int(spec["reserved_ram_mib"]) if spec.get("reserved_ram_mib") is not None else def_ram
+    vram = int(spec["reserved_vram_mib"]) if spec.get("reserved_vram_mib") is not None else def_vram
+    if ram > SIMPLE_MAX_RAM_MIB:
+        return f"requests {ram} MiB RAM (simple-job max is {SIMPLE_MAX_RAM_MIB} MiB)"
+    if vram > SIMPLE_MAX_VRAM_MIB:
+        return f"requests {vram} MiB VRAM (simple-job max is {SIMPLE_MAX_VRAM_MIB} MiB)"
+    return None
+
+
+def require_job_scope(spec: dict, kind: str) -> None:
+    if pool_job_scope() != "simple_only":
+        return
+    reason = check_simple_job(spec, kind)
+    if reason is not None:
+        raise SystemExit(f"{socket.gethostname()} only accepts simple jobs ({reason})")
 
 
 @contextlib.contextmanager
@@ -815,6 +880,7 @@ def cmd_status() -> int:
     heavy1_busy = probe_lock_busy(HEAVY_SLOT1_PATH)
     info = {
         "pool_enabled": pool_generation() is not None,
+        "job_scope": pool_job_scope(),
         "hostname": socket.gethostname(),
         "os": platform.system().lower(),
         "home": str(HOME),
@@ -1421,14 +1487,27 @@ def mac_job_budget(spec: dict, min_free_mib: int, deadline: float, cancel_file: 
         time.sleep(min(2, max(0, deadline - time.monotonic())))
 
 
+def mac_background_threads() -> int:
+    total = os.cpu_count() or 2
+    half = max(1, total // 2)
+    try:
+        eff = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.perflevel1.physicalcpu"], timeout=2).strip())
+        if eff > 0:
+            return max(1, min(eff, half))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return half
+
+
 def mac_background_command(command, use_shell: bool, budget_mib: int) -> list[str]:
     # taskpolicy execs the program, preserving the process group for cancel/timeout.
+    # -d throttle caps background disk I/O so interactive macOS apps stay smooth.
     args = ["/bin/sh", "-c", command] if use_shell else list(command)
     if Path(args[0]).stem.lower() == "blender":
         flags = args[1:args.index("--") if "--" in args else len(args)]
         if not any(f in ("-t", "--threads") or f.startswith("--threads=") for f in flags):
-            args[1:1] = ["--threads", str(max(1, (os.cpu_count() or 2) // 2))]
-    return ["/usr/sbin/taskpolicy", "-b", "-c", "utility", "-m", str(budget_mib), *args]
+            args[1:1] = ["--threads", str(mac_background_threads())]
+    return ["/usr/sbin/taskpolicy", "-b", "-c", "utility", "-d", "throttle", "-m", str(budget_mib), *args]
 
 
 def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = False,
@@ -1527,6 +1606,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     is_cpu_lane = target_lock == CPU_LOCK_PATH
     lane = "cpu-light" if is_cpu_lane else (target_lock.name if target_lock else "unlocked")
     kind = infer_job_kind(spec, cmd0_resolved)
+    require_job_scope(spec, kind)
     priority = int(spec.get("priority", 50))
     owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
     whole_gpu = bool(spec.get("whole_gpu", False))
@@ -1718,6 +1798,9 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
             )
 
         if sys.platform == "darwin":
+            mac_threads = str(mac_background_threads())
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "CARGO_BUILD_JOBS"):
+                env.setdefault(var, mac_threads)
             resolved = mac_background_command(resolved, use_shell, memory_limit_mib)
             use_shell = False
             cmd_display = " ".join(resolved)
@@ -1743,6 +1826,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
             logf.flush()
             with launch_gate():
                 require_pool(generation)
+                require_job_scope(spec, kind)
                 if cancel_file.exists():
                     raise KeyboardInterrupt("Canceled before launch")
                 # Even old specs may share out/ with a previous finished run.

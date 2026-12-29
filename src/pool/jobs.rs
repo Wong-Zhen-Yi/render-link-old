@@ -672,7 +672,16 @@ fn submit_local(
 ) -> Result<SubmitReport> {
     let t0 = Instant::now();
     let generation = super::participation::generation()?;
-    let (_, avail_mib) = local_memory_mib();
+    let (total_mib, avail_mib) = local_memory_mib();
+    let kind = infer_kind(&opts.command, opts.kind.as_deref());
+    let res = job_resources_for(opts, total_mib);
+    guard::accepts_job_scope(
+        &crate::util::local_hostname(),
+        super::participation::job_scope(),
+        &res,
+        super::workloads::is_unreal_job(&kind, &opts.command),
+    )
+    .map_err(anyhow::Error::msg)?;
     if let Some(avail) = avail_mib {
         ensure!(
             avail >= opts.local_min_free_mib,
@@ -960,6 +969,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_fh))
         .stderr(Stdio::from(stderr_fh));
+    guard::apply_platform_job_env(&mut cmd, &spec.env);
     for (k, v) in &spec.env {
         cmd.env(k, expand(v));
     }

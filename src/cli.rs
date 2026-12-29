@@ -19,7 +19,13 @@ fn state(node: &NodeStatus) -> &'static str {
     } else if node.guard.as_ref().is_some_and(|g| g.holding_new_jobs) {
         "holding"
     } else if node.busy || node.cpu_busy || !node.active_jobs.is_empty() {
-        "busy"
+        if node.job_scope.is_simple_only() {
+            "busy (simple)"
+        } else {
+            "busy"
+        }
+    } else if node.job_scope.is_simple_only() {
+        "ready (simple)"
     } else {
         "ready"
     }
@@ -63,16 +69,27 @@ pub async fn devices(as_json: bool) -> Result<i32> {
 
 pub fn workloads(as_json: bool) -> Result<i32> {
     let profiles = pool::workloads::PROFILES;
+    let simple_limits = pool::workloads::SimpleJobLimits::DEFAULT;
     if as_json {
-        println!("{}", json!({"workloads": profiles}));
+        println!(
+            "{}",
+            json!({"workloads": profiles, "simple_limits": simple_limits})
+        );
     } else {
-        println!("{:<16} {:>5} {:>5}  Jobs", "Kind", "RAM", "VRAM");
+        println!(
+            "{:<16} {:<7} {:>5} {:>5}  Jobs",
+            "Kind", "Tier", "RAM", "VRAM"
+        );
         for p in profiles {
             println!(
-                "{:<16} {:>5} {:>5}  {}",
-                p.kind, p.reserve_ram_mib, p.reserve_vram_mib, p.jobs
+                "{:<16} {:<7} {:>5} {:>5}  {}",
+                p.kind, p.tier, p.reserve_ram_mib, p.reserve_vram_mib, p.jobs
             );
         }
+        println!(
+            "Simple-only limits: {}.",
+            pool::workloads::SimpleJobLimits::SUMMARY
+        );
         println!(
             "Estimates in MiB. Use --kind with run, submit or map. Pin model jobs to a prepared target."
         );
@@ -232,7 +249,15 @@ pub async fn health(port: u16, as_json: bool) -> Result<()> {
         );
         println!(
             "Local pool       {}",
-            if participation.enabled { "on" } else { "off" }
+            match (
+                participation.enabled,
+                participation.job_scope.is_simple_only()
+            ) {
+                (true, true) => "on (simple jobs only)",
+                (true, false) => "on (all jobs)",
+                (false, true) => "off (simple jobs only when on)",
+                (false, false) => "off",
+            }
         );
         if participation.worker_update_required {
             println!("The installed Python worker needs an update.");

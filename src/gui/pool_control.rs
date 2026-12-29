@@ -5,7 +5,8 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::task::{BgTask, PollState};
 use super::{theme, widgets};
-use crate::pool::participation::{self, Status};
+use crate::pool::participation::{self, JobScope, Status};
+use crate::pool::workloads::SimpleJobLimits;
 
 #[derive(Default)]
 pub(super) struct PoolControl {
@@ -20,6 +21,7 @@ pub(super) struct PoolControl {
 enum Action {
     Refresh,
     Set(bool),
+    SetScope(JobScope),
     Update,
 }
 
@@ -30,6 +32,7 @@ impl PoolControl {
             match action {
                 Action::Refresh => {}
                 Action::Set(enabled) => participation::set(enabled)?,
+                Action::SetScope(scope) => participation::set_job_scope(scope)?,
                 Action::Update => participation::update_worker()?,
             }
             participation::status()
@@ -71,6 +74,10 @@ impl PoolControl {
         self.status.as_ref().map(|s| s.enabled)
     }
 
+    pub(super) fn job_scope(&self) -> Option<JobScope> {
+        self.status.as_ref().map(|s| s.job_scope)
+    }
+
     pub(super) fn saving(&self) -> bool {
         self.saving
     }
@@ -78,6 +85,12 @@ impl PoolControl {
     pub(super) fn set_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
         if !self.saving && self.status.as_ref().is_some_and(|s| s.enabled != enabled) {
             self.start(ctx, Action::Set(enabled));
+        }
+    }
+
+    pub(super) fn set_job_scope(&mut self, ctx: &egui::Context, scope: JobScope) {
+        if !self.saving && self.status.as_ref().is_some_and(|s| s.job_scope != scope) {
+            self.start(ctx, Action::SetScope(scope));
         }
     }
 
@@ -101,12 +114,30 @@ fn controls(ui: &mut Ui, status: &Status, saving: bool, transferring: bool) -> O
     let changed = ui.add_enabled(!saving, switch)
         .on_hover_text("Run background jobs here. Switching off lets current jobs finish and blocks queued and new jobs. Hosting stays unchanged.")
         .changed();
+    let mut simple_only = status.job_scope.is_simple_only();
+    let scope_changed = ui
+        .add_enabled(!saving, widgets::switch(&mut simple_only, "Simple only"))
+        .on_hover_text(format!(
+            "Only accept simple jobs on this computer ({}). Allows test, compute, encode, bob, mesh, motion, audio, and build; blocks heavy Blender renders, bakes, rigs, LLM, voice, and Unreal.",
+            SimpleJobLimits::SUMMARY
+        ))
+        .changed();
     let note = |ui: &mut Ui, text: &str, color| {
         ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
     };
-    if saving || changed {
+    if saving || changed || scope_changed {
         note(ui, "Updating compute pool…", theme::MUTED);
-        return changed.then_some(Action::Set(enabled));
+        if changed {
+            return Some(Action::Set(enabled));
+        }
+        if scope_changed {
+            return Some(Action::SetScope(if simple_only {
+                JobScope::SimpleOnly
+            } else {
+                JobScope::All
+            }));
+        }
+        return None;
     }
     if status.finishing {
         note(
@@ -150,6 +181,8 @@ mod tests {
         theme::apply(&ctx);
         let mut status = Status {
             enabled: true,
+            job_scope: JobScope::All,
+            simple_limits: SimpleJobLimits::DEFAULT,
             finishing: true,
             worker_update_required: false,
         };

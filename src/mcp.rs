@@ -637,7 +637,13 @@ async fn call(params: &Value) -> std::result::Result<Value, (i64, String)> {
     let outcome = match name {
         "pool_workloads" => {
             with(args, |_: NoArgs| async {
-                Reply::json(&json!({"workloads": pool::workloads::PROFILES}), false)
+                Reply::json(
+                    &json!({
+                        "workloads": pool::workloads::PROFILES,
+                        "simple_limits": pool::workloads::SimpleJobLimits::DEFAULT,
+                    }),
+                    false,
+                )
             })
             .await
         }

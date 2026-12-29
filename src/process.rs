@@ -395,44 +395,12 @@ mod windows {
 #[cfg(target_os = "macos")]
 mod macos {
     const PROC_ALL_PIDS: u32 = 1;
-    const PROC_PIDTASKINFO: i32 = 4;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    #[allow(dead_code)]
-    struct TaskInfo {
-        virtual_size: u64,
-        resident_size: u64,
-        total_user: u64,
-        total_system: u64,
-        threads_user: u64,
-        threads_system: u64,
-        policy: i32,
-        faults: i32,
-        pageins: i32,
-        cow_faults: i32,
-        messages_sent: i32,
-        messages_received: i32,
-        syscalls_mach: i32,
-        syscalls_unix: i32,
-        csw: i32,
-        threadnum: i32,
-        numrunning: i32,
-        priority: i32,
-    }
 
     unsafe extern "C" {
         fn proc_listpids(
             kind: u32,
             typeinfo: u32,
             buffer: *mut std::ffi::c_void,
-            buffersize: i32,
-        ) -> i32;
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut TaskInfo,
             buffersize: i32,
         ) -> i32;
         fn proc_name(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
@@ -442,25 +410,48 @@ mod macos {
         pids().into_iter().filter_map(one).collect()
     }
 
+    fn c_chars_to_name(chars: &[libc::c_char]) -> Option<String> {
+        let bytes: Vec<u8> = chars
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let name = super::clip(&String::from_utf8_lossy(&bytes));
+        (!name.is_empty()).then_some(name)
+    }
+
     fn one(pid: u32) -> Option<super::ProcessInfo> {
         if pid <= 1 {
             return None;
         }
-        let mut info = TaskInfo::default();
-        let size = std::mem::size_of::<TaskInfo>() as i32;
-        // SAFETY: `info` is writable and `size` is its byte length.
-        let got = unsafe { proc_pidinfo(pid as i32, PROC_PIDTASKINFO, 0, &mut info, size) };
+        // Single syscall retrieves ppid, pgid, process name, and resident size
+        // so pool job trees, RSS sums, and SIGSTOP/SIGCONT process groups work
+        // accurately on macOS.
+        let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskallinfo>() as i32;
+        // SAFETY: `info` is writable and `size` is its exact byte length.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTASKALLINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
         if got < size {
             return None;
         }
-        let name = process_name(pid)?;
+        let name = c_chars_to_name(&info.pbsd.pbi_name)
+            .or_else(|| c_chars_to_name(&info.pbsd.pbi_comm))
+            .or_else(|| process_name(pid))?;
         Some(super::ProcessInfo {
             pid,
-            ppid: 0,
-            pgid: 0,
+            ppid: info.pbsd.pbi_ppid,
+            pgid: info.pbsd.pbi_pgid,
             cmdline: name.clone(),
             name,
-            rss_bytes: info.resident_size,
+            rss_bytes: info.ptinfo.pti_resident_size,
         })
     }
 

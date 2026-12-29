@@ -61,17 +61,36 @@ pub struct GuardPolicy {
 }
 
 impl GuardPolicy {
-    /// Picks defaults appropriate for this machine's total RAM:
-    /// - Up to 18 GiB (e.g. 16 GB Ubuntu): warn < 3 GB, act < 1.5 GB,
+    /// Picks defaults appropriate for this machine's total RAM and OS:
+    /// - macOS (unified memory): single heavy lane, conservative headroom to keep
+    ///   WindowServer and Metal smooth without swap thrashing.
+    /// - Linux/Windows up to 18 GiB (e.g. 16 GB Ubuntu): warn < 3 GB, act < 1.5 GB,
     ///   keep 6 GB free for Unreal.
-    /// - Over 18 GiB (e.g. 32 GB Room-PC): warn < 4 GB, act < 2.5 GB.
-    ///
-    /// Both sizes have two heavy slots (or 1 exclusive whole-GPU job like
-    /// Unreal). What a job reserves decides whether the second one may start,
-    /// not the size of the machine: a small render must not wait for another
-    /// small render while most of the memory is free.
+    /// - Linux/Windows over 18 GiB (e.g. 32 GB Room-PC): warn < 4 GB, act < 2.5 GB.
     pub fn for_machine(ram_total_mib: Option<u64>) -> Self {
-        let mut policy = if ram_total_mib.unwrap_or(16_384) <= 18_432 {
+        let mut policy = if cfg!(target_os = "macos") {
+            if ram_total_mib.unwrap_or(16_384) <= 18_432 {
+                Self {
+                    warn_mib: 3584,
+                    act_mib: 2048,
+                    critical_mib: 1024,
+                    resume_mib: 4096,
+                    unreal_min_free_mib: 6144,
+                    external_warn_mib: 2500,
+                    max_heavy_jobs: 1,
+                }
+            } else {
+                Self {
+                    warn_mib: 4096,
+                    act_mib: 2560,
+                    critical_mib: 1280,
+                    resume_mib: 4608,
+                    unreal_min_free_mib: 6144,
+                    external_warn_mib: 4096,
+                    max_heavy_jobs: 1,
+                }
+            }
+        } else if ram_total_mib.unwrap_or(16_384) <= 18_432 {
             Self {
                 warn_mib: 3072,
                 act_mib: 1536,
@@ -307,6 +326,10 @@ pub struct GuardSnapshot {
     /// Detect an off/on cycle even when both changes fell between surveys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_generation: Option<u64>,
+    /// Absent on older hosts. Indicates whether this computer accepts all jobs
+    /// or only quantified simple jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_scope: Option<super::participation::JobScope>,
     pub node: String,
     pub os: String,
     #[serde(default)]
@@ -615,20 +638,7 @@ fn env_u64(key: &str) -> Option<u64> {
 }
 
 fn local_hostname() -> String {
-    if let Ok(name) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if let Ok(text) = fs::read_to_string("/etc/hostname") {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    "local".to_owned()
+    crate::util::local_hostname()
 }
 
 fn read_memory_pressure_full_avg10() -> Option<f32> {
@@ -646,7 +656,17 @@ fn read_memory_pressure_full_avg10() -> Option<f32> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Map macOS VM memory pressure levels (1=normal, 2=warn, 4=critical)
+        // onto the same 0..100 pressure scale used by Linux PSI (`>= 25.0` triggers action).
+        match crate::util::macos_memory_pressure_level()? {
+            0 | 1 => Some(0.0),
+            2 => Some(25.0),
+            _ => Some(80.0),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -662,6 +682,16 @@ pub struct GpuSample {
 fn sample_nvidia_gpu() -> GpuSample {
     #[cfg(target_os = "macos")]
     {
+        // Apple Silicon shares unified memory with Metal; report the GPU name
+        // without double-counting unified RAM as separate VRAM.
+        #[cfg(target_arch = "aarch64")]
+        if let Some(chip) = crate::util::macos_chip_brand() {
+            return GpuSample {
+                name: Some(format!("{chip} (Metal)")),
+                vram_free_mib: None,
+                vram_total_mib: None,
+            };
+        }
         GpuSample::default()
     }
     #[cfg(not(target_os = "macos"))]
@@ -1304,7 +1334,15 @@ pub fn wrap_memory_limited_command(
     let _ = (memory_limit_mib, scope_tag);
     #[cfg(target_os = "macos")]
     {
-        let mut args = vec!["-b".to_owned(), "-c".to_owned(), "utility".to_owned()];
+        // Run background pool jobs at utility QoS with throttled disk I/O and
+        // a dynamic memory budget so macOS remains responsive on Apple Silicon.
+        let mut args = vec![
+            "-b".to_owned(),
+            "-c".to_owned(),
+            "utility".to_owned(),
+            "-d".to_owned(),
+            "throttle".to_owned(),
+        ];
         if let Some(free) = local_memory_mib().1 {
             let budget = free.saturating_sub(3072).max(1);
             let limit = memory_limit_mib.unwrap_or(budget).min(budget);
@@ -1319,8 +1357,8 @@ pub fn wrap_memory_limited_command(
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "-t" || arg == "--threads" || arg.starts_with("--threads="))
         {
-            let cores = std::thread::available_parallelism().map_or(2, usize::from);
-            args.extend(["--threads".to_owned(), (cores / 2).max(1).to_string()]);
+            let threads = crate::util::macos_background_threads();
+            args.extend(["--threads".to_owned(), threads.to_string()]);
         }
         args.extend_from_slice(&argv[1..]);
         ("/usr/sbin/taskpolicy".to_owned(), args)
@@ -1731,6 +1769,7 @@ impl GuardMonitor {
         GuardSnapshot {
             pool_enabled: None,
             pool_generation: None,
+            job_scope: None,
             node: self.node.clone(),
             os: std::env::consts::OS.to_owned(),
             cpu_count: std::thread::available_parallelism()
@@ -1929,6 +1968,7 @@ pub fn local_snapshot() -> GuardSnapshot {
     snapshot.pool_generation = super::participation::generation().ok();
     let enabled = snapshot.pool_generation.is_some();
     snapshot.pool_enabled = Some(enabled);
+    snapshot.job_scope = Some(super::participation::job_scope());
     // Also signal a hold to clients predating pool_enabled. Never feed this
     // preference back into the memory monitor's pause/resume decisions.
     snapshot.holding_new_jobs |= !enabled;
@@ -1939,7 +1979,9 @@ pub fn local_snapshot() -> GuardSnapshot {
 /// pressure hold, but read reservations and available RAM again under the
 /// admission gate. Queued Python workers never consume a reservation.
 pub(super) fn admission_snapshot() -> GuardSnapshot {
-    load_snapshot(true)
+    let mut snap = load_snapshot(true);
+    snap.job_scope = Some(super::participation::job_scope());
+    snap
 }
 
 fn load_snapshot(admission: bool) -> GuardSnapshot {
@@ -2118,12 +2160,77 @@ pub(super) async fn fetch_snapshot_at(
     serde_json::from_str::<GuardSnapshot>(body).context("invalid remote GuardSnapshot JSON")
 }
 
+/// Checks whether a node's configured `job_scope` permits running `req`.
+/// Returns `Err` immediately when the node is in `simple_only` mode and the job
+/// exceeds the quantified simple-job thresholds.
+pub fn accepts_job_scope(
+    node_name: &str,
+    scope: super::participation::JobScope,
+    req: &JobResources,
+    is_unreal: bool,
+) -> Result<(), String> {
+    if scope.is_simple_only() {
+        super::workloads::check_simple_job(
+            req.reserve_ram_mib,
+            req.reserve_vram_mib,
+            req.whole_gpu,
+            is_unreal,
+        )
+        .map_err(|why| format!("{node_name} only accepts simple jobs ({why})"))?;
+    }
+    Ok(())
+}
+
+/// Applies platform-specific environment defaults for local background pool jobs.
+/// On macOS, ensures Homebrew/Blender paths are visible and caps common CPU thread
+/// pools to efficiency/half cores unless overridden by the caller.
+pub(super) fn apply_platform_job_env(
+    cmd: &mut tokio::process::Command,
+    explicit_env: &HashMap<String, String>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let threads = crate::util::macos_background_threads().to_string();
+        for key in [
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "RAYON_NUM_THREADS",
+            "CARGO_BUILD_JOBS",
+        ] {
+            if !explicit_env.contains_key(key) && std::env::var_os(key).is_none() {
+                cmd.env(key, &threads);
+            }
+        }
+        if !explicit_env.contains_key("PATH") {
+            let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default();
+            for extra in crate::util::MACOS_EXTRA_PATH_DIRS {
+                let p = PathBuf::from(extra);
+                if p.is_dir() && !dirs.iter().any(|d| d == &p) {
+                    dirs.push(p);
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (cmd, explicit_env);
+}
+
 /// Evaluates whether a node's `GuardSnapshot` has enough effective headroom
-/// (accounting for running + waiting reservations and whole-GPU exclusivity)
-/// to admit a job with `req`.
+/// (accounting for running + waiting reservations, job scope, and whole-GPU
+/// exclusivity) to admit a job with `req`.
 pub fn can_admit(snap: &GuardSnapshot, req: &JobResources, is_unreal: bool) -> Result<(), String> {
     if snap.pool_enabled == Some(false) {
         return Err(format!("{} is out of the compute pool", snap.node));
+    }
+    if let Some(scope) = snap.job_scope {
+        accepts_job_scope(&snap.node, scope, req, is_unreal)?;
     }
     if snap.holding_new_jobs {
         return Err(format!(
@@ -2761,10 +2868,12 @@ mod tests {
                 .is_some_and(|a| a.contains("sweep-low") && a.contains("weapons"))
         );
 
-        // Tick 4: recovered to 4000 MiB (1st recovery tick -> wait for hysteresis).
+        let recovered_mib = monitor.policy.resume_mib + 128;
+
+        // Tick 4: recovered above resume_mib (1st recovery tick -> wait for hysteresis).
         let _ = monitor.evaluate_tick(
             Some(16384),
-            Some(4000),
+            Some(recovered_mib),
             Some(0.0),
             GpuSample::default(),
             true,
@@ -2780,10 +2889,10 @@ mod tests {
         );
         assert!(resumed.is_empty());
 
-        // Tick 5: still 4000 MiB (2nd recovery tick -> resumes `run-low`).
+        // Tick 5: still above resume_mib (2nd recovery tick -> resumes `run-low`).
         let s5 = monitor.evaluate_tick(
             Some(16384),
-            Some(4000),
+            Some(recovered_mib),
             Some(0.0),
             GpuSample::default(),
             true,
@@ -3058,5 +3167,79 @@ mod tests {
         resume_pool_job(pid, pid).expect("SIGCONT");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn simple_only_guard_admits_simple_jobs_and_rejects_heavy_jobs() {
+        let mut monitor =
+            GuardMonitor::with_policy("macbook", GuardPolicy::for_machine(Some(16384)));
+        let mut snap = monitor.evaluate_tick(
+            Some(16384),
+            Some(10_000),
+            Some(0.0),
+            GpuSample::default(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+        );
+        snap.pool_enabled = Some(true);
+        snap.job_scope = Some(super::super::participation::JobScope::SimpleOnly);
+
+        let simple = JobResources::defaults_for(
+            "encode",
+            &["ffmpeg".into()],
+            Some(16384),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(can_admit(&snap, &simple, false).is_ok());
+
+        let heavy_render = JobResources::defaults_for(
+            "render",
+            &["blender".into()],
+            Some(16384),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let err = can_admit(&snap, &heavy_render, false).unwrap_err();
+        assert!(err.contains("only accepts simple jobs"), "{err}");
+
+        let light_preview = JobResources::defaults_for(
+            "render",
+            &["blender".into()],
+            Some(16384),
+            Some(1536),
+            Some(1024),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(can_admit(&snap, &light_preview, false).is_ok());
+
+        let unreal = JobResources::defaults_for(
+            "compute",
+            &["UnrealEditor".into(), "Game.uproject".into()],
+            Some(16384),
+            Some(1024),
+            Some(0),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(can_admit(&snap, &unreal, true).is_err());
     }
 }

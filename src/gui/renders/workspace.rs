@@ -129,7 +129,13 @@ impl Gui {
             let mut right = body;
             right.min.x = right.max.x - (header.width() * 0.24).clamp(222.0, 280.0);
             body.max.x = right.min.x - 18.0;
-            view.inspector(&mut area(ui, right), local, active);
+            view.inspector(
+                &mut area(ui, right),
+                local,
+                active,
+                &mut self.desktop.borrow_mut().pool,
+                self.rt.handle(),
+            );
         }
         (body, refresh)
     }
@@ -390,19 +396,26 @@ impl RendersView {
             });
     }
 
-    fn inspector(&self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
-        let name = self.selected_node.as_deref().unwrap_or(local);
-        let snap = self.guards.get(name);
-        let jobs = self.jobs_on_node(active, name);
+    fn inspector(
+        &mut self,
+        ui: &mut Ui,
+        local: &str,
+        active: &[&PoolJobItem],
+        pool: &mut crate::gui::pool_control::PoolControl,
+        rt: &tokio::runtime::Handle,
+    ) {
+        let name = self.selected_node.as_deref().unwrap_or(local).to_owned();
+        let snap = self.guards.get(&name).cloned();
+        let jobs = self.jobs_on_node(active, &name);
         let work = Workload::new(&jobs);
-        let (label, color) = work.status(snap);
+        let (label, color) = work.status(snap.as_ref());
         let Workload {
             running,
             waiting,
             paused,
         } = work;
         let frame = egui::Frame::NONE
-            .fill(if inactive(snap) {
+            .fill(if inactive(snap.as_ref()) {
                 theme::BG
             } else {
                 Color32::from_rgb(56, 66, 79)
@@ -410,25 +423,27 @@ impl RendersView {
             .stroke(Stroke::new(1.0, Color32::from_rgb(69, 81, 94)))
             .corner_radius(12)
             .inner_margin(14);
+        let mut scope_change = None;
         egui::ScrollArea::vertical().id_salt("details").show(ui, |ui| {
             frame.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.horizontal(|ui| {
-                    widgets::icon(ui, Icon::Monitor, 16.0, self.computer_color(name, local));
-                    let title = RichText::new(name).font(theme::semibold(12.5));
-                    ui.add(egui::Label::new(title).truncate()).on_hover_text(name);
+                    widgets::icon(ui, Icon::Monitor, 16.0, self.computer_color(&name, local));
+                    let title = RichText::new(&name).font(theme::semibold(12.5));
+                    ui.add(egui::Label::new(title).truncate()).on_hover_text(&name);
                 });
                 ui.horizontal(|ui| {
                     widgets::dot(ui, color);
                     ui.colored_label(color, label);
                 });
                 ui.separator();
-                let Some(s) = snap else {
+                let Some(s) = snap.as_ref() else {
                     ui.weak("Recent jobs may be out of date. Check the load guard on this computer.");
                     return;
                 };
-                if name == local { ui.weak("This computer"); }
+                let is_local = name == local;
+                if is_local { ui.weak("This computer"); }
                 metric(ui, "System", &s.os);
                 if let Some(usage) = s.cpu_percent.filter(|&v| v <= 100) {
                     metric(ui, "CPU usage", &format!("{usage}%"));
@@ -438,6 +453,47 @@ impl RendersView {
                     && let Some(time) = peer.response {
                     metric(ui, "Response", &format!("{} ms", time.as_millis()));
                 }
+                let current_scope = if is_local {
+                    pool.job_scope().or(s.job_scope)
+                } else {
+                    s.job_scope
+                };
+                if let Some(scope) = current_scope {
+                    let saving = if is_local {
+                        pool.saving()
+                    } else {
+                        self.switches.contains_key(&name)
+                    };
+                    ui.separator();
+                    ui.strong("Job scope");
+                    let mut simple_only = scope.is_simple_only();
+                    if ui
+                        .add_enabled(
+                            !saving,
+                            widgets::switch(&mut simple_only, "Simple jobs only"),
+                        )
+                        .on_hover_text(format!(
+                            "Restrict {} to simple jobs ({}).",
+                            name,
+                            crate::pool::workloads::SimpleJobLimits::SUMMARY
+                        ))
+                        .changed()
+                    {
+                        scope_change = Some(if simple_only {
+                            crate::pool::participation::JobScope::SimpleOnly
+                        } else {
+                            crate::pool::participation::JobScope::All
+                        });
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(crate::pool::workloads::SimpleJobLimits::SUMMARY)
+                                .small()
+                                .color(theme::MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.separator();
                 ui.strong("Memory");
                 memory(ui, "RAM", s.ram_total_mib, s.ram_free_mib);
@@ -445,8 +501,12 @@ impl RendersView {
                     metric(ui, "Available", &format_mib(ram));
                 }
                 if let Some(gpu) = &s.gpu_name { ui.weak(gpu); }
-                memory(ui, "VRAM", s.vram_total_mib, s.vram_free_mib);
-                if let Some(vram) = s.vram_free_mib { metric(ui, "VRAM free", &format_mib(vram)); }
+                if s.vram_total_mib.is_some() {
+                    memory(ui, "VRAM", s.vram_total_mib, s.vram_free_mib);
+                    if let Some(vram) = s.vram_free_mib { metric(ui, "VRAM free", &format_mib(vram)); }
+                } else if s.os == "macos" && s.gpu_name.is_some() {
+                    metric(ui, "GPU memory", "Unified");
+                }
                 ui.separator();
                 ui.strong("Work on this computer");
                 metric(ui, "Running", &running.to_string());
@@ -462,6 +522,24 @@ impl RendersView {
                 }
             });
         });
+        if let Some(new_scope) = scope_change {
+            if name == local {
+                pool.set_job_scope(ui.ctx(), new_scope);
+            } else {
+                self.switch_errors.remove(&name);
+                let device = name.clone();
+                let task = BgTask::spawn(rt, ui.ctx(), async move {
+                    crate::pool::participation::set_remote_scope(&device, new_scope).await
+                });
+                self.switches.insert(
+                    name,
+                    dashboard::RemoteSwitch {
+                        target: dashboard::RemoteSwitchTarget::Scope(new_scope),
+                        task,
+                    },
+                );
+            }
+        }
     }
 }
 

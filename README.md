@@ -10,8 +10,8 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 - **System tray (`rl tray`):** start with just the tray icon. Its menu shows whether this computer is accepting or finishing work. Choose **Open Render Link**, **Join compute pool** or **Leave compute pool**, or **Quit Render Link**. On Windows, right-click for the menu or double-click to open the monitor.
 - **Agent-Friendly CLI (`rl` / `render-link`):**
   - `rl status [--json]` — machines, RAM, GPU/VRAM, load-guard state, locks, shared mount, active jobs.
-  - `rl workloads [--json]` — job kinds, examples and initial RAM and VRAM estimates.
-  - `rl run` / `rl submit` / `rl wait <run_id> --json` / `rl jobs --json` / `rl logs <run_id>` / `rl cancel <run_id>` / `rl watch --json` / `rl config` / `rl participation [on|off]`.
+  - `rl workloads [--json]` — job kinds, simple/heavy tier, examples, simple-job limits, and initial RAM and VRAM estimates.
+  - `rl run` / `rl submit` / `rl wait <run_id> --json` / `rl jobs --json` / `rl logs <run_id>` / `rl cancel <run_id>` / `rl watch --json` / `rl config` / `rl participation [on|off|simple|all] [--scope all|simple]`.
   - `rl map` / `rl pipeline` — parallel work-stealing fan-out and DAG pipelines.
   - `render-link pool <subcommand>` also remains supported as a backwards-compatible alias.
   - Lock-lane scheduling (`auto`, `cpu`, `gpu`, `none`), RAM/VRAM reservations (`--reserve-ram-mib`, `--reserve-vram-mib`, `--whole-gpu`), per-job memory limits (`systemd-run` `MemoryMax` on Linux, Job Object limits on Windows), and single-machine Blender delegation.

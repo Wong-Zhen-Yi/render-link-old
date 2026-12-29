@@ -98,6 +98,10 @@ impl ksni::Tray for Item {
                 self.state.toggle(),
                 self.state.enabled.map(|on| Action::Set(!on)),
             ),
+            Self::entry(
+                self.state.scope_toggle(),
+                self.state.next_scope().map(Action::SetScope),
+            ),
             MenuItem::Separator,
             Self::entry(QUIT, Some(Action::Quit)),
         ]

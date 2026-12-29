@@ -385,3 +385,50 @@ fn local_map_continues_after_failed_item_and_remains_on_target() {
     assert_eq!(doc["completed_by_node"], serde_json::json!({"local": 2}));
     assert_eq!(result.status.code(), Some(1));
 }
+
+#[test]
+fn simple_only_participation_blocks_heavy_jobs_and_allows_simple_jobs() {
+    let home = tempfile::tempdir().unwrap();
+    let status = report(home.path(), &["participation", "simple"]);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["job_scope"], "simple_only");
+    assert_eq!(status["simple_limits"]["max_ram_mib"], 2560);
+    assert_eq!(status["simple_limits"]["max_vram_mib"], 1536);
+
+    let simple_plan = report(
+        home.path(),
+        &["run", "--kind", "test", "--dry-run", "local", "echo", "hi"],
+    );
+    assert_eq!(simple_plan["target"], "local");
+
+    let mut heavy = isolated(home.path());
+    heavy.args([
+        "run",
+        "--kind",
+        "render",
+        "--dry-run",
+        "--json",
+        "local",
+        "blender",
+    ]);
+    let out = heavy.output().unwrap();
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("only accepts simple jobs"),
+        "expected simple-only rejection, got: {combined}"
+    );
+
+    let all_status = report(home.path(), &["participation", "--scope", "all"]);
+    assert_eq!(all_status["enabled"], true);
+    assert_eq!(all_status["job_scope"], "all");
+    let heavy_plan = report(
+        home.path(),
+        &["run", "--kind", "render", "--dry-run", "local", "blender"],
+    );
+    assert_eq!(heavy_plan["target"], "local");
+}

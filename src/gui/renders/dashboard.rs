@@ -70,9 +70,15 @@ pub(super) struct Peer {
     pub(super) response: Option<Duration>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RemoteSwitchTarget {
+    Enabled(bool),
+    Scope(participation::JobScope),
+}
+
 pub(super) struct RemoteSwitch {
-    enabled: bool,
-    task: BgTask<anyhow::Result<participation::Status>>,
+    pub(super) target: RemoteSwitchTarget,
+    pub(super) task: BgTask<anyhow::Result<participation::Status>>,
 }
 
 impl RendersView {
@@ -238,7 +244,15 @@ impl RendersView {
             if switch.task.is_running() {
                 return true;
             }
-            if self.guards.get(name).and_then(|s| s.pool_enabled) != Some(switch.enabled) {
+            let confirmed = match switch.target {
+                RemoteSwitchTarget::Enabled(enabled) => {
+                    self.guards.get(name).and_then(|s| s.pool_enabled) == Some(enabled)
+                }
+                RemoteSwitchTarget::Scope(scope) => {
+                    self.guards.get(name).and_then(|s| s.job_scope) == Some(scope)
+                }
+            };
+            if !confirmed {
                 self.switch_errors.insert(name.clone(), format!("The guard on {name} did not confirm the new pool setting. Refresh to check it."));
             }
             false
@@ -497,7 +511,13 @@ impl RendersView {
                 let task = BgTask::spawn(rt, ui.ctx(), async move {
                     participation::set_remote(&device, enabled).await
                 });
-                self.switches.insert(name, RemoteSwitch { enabled, task });
+                self.switches.insert(
+                    name,
+                    RemoteSwitch {
+                        target: RemoteSwitchTarget::Enabled(enabled),
+                        task,
+                    },
+                );
             }
         }
         self.switch_errors.retain(|_, error| {
@@ -586,8 +606,17 @@ impl Workload {
         }
         let work = Self::new(jobs);
         let (label, color) = work.activity();
+        let simple_only = snap
+            .is_some_and(|s| s.job_scope == Some(crate::pool::participation::JobScope::SimpleOnly));
         if jobs.is_empty() {
-            return (label.to_owned(), color);
+            return (
+                if simple_only {
+                    format!("{label} · Simple only")
+                } else {
+                    label.to_owned()
+                },
+                color,
+            );
         }
         if let [job] = jobs {
             let state = match job.status.as_str() {
@@ -720,6 +749,8 @@ fn paint_resources(p: &egui::Painter, body: Rect, snap: &GuardSnapshot, color: C
                 p.rect_filled(bar, 2, color);
             }
             (value, theme::TEXT)
+        } else if label == "VRAM" && snap.os == "macos" && snap.gpu_name.is_some() {
+            ("Unified".to_owned(), theme::MUTED)
         } else {
             ("Unavailable".to_owned(), theme::FAINT)
         };
@@ -900,7 +931,7 @@ mod tests {
         view.switches.insert(
             "worker".into(),
             RemoteSwitch {
-                enabled: false,
+                target: RemoteSwitchTarget::Enabled(false),
                 task: BgTask::default(),
             },
         );

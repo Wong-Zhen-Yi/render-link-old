@@ -275,6 +275,10 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
 
 /// Best-effort local hostname (short form).
 pub fn local_hostname() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = macos_local_hostname() {
+        return name.to_owned();
+    }
     #[cfg(unix)]
     {
         let mut buf = [0u8; 256];
@@ -296,64 +300,211 @@ pub fn local_hostname() -> String {
         .unwrap_or_else(|| "local".to_owned())
 }
 
-/// macOS physical/available memory helper in MiB using `sysctl` and `vm_stat`.
 #[cfg(target_os = "macos")]
-pub fn macos_memory_mib() -> (Option<u64>, Option<u64>) {
-    let total = Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u64>()
-                .ok()
-        })
-        .map(|b| b / (1024 * 1024));
-
-    let avail = Command::new("vm_stat")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_vm_stat_avail_mib(&String::from_utf8_lossy(&o.stdout)));
-
-    (total, avail)
+fn macos_local_hostname() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        // On macOS, DHCP/DNS reverse lookups frequently set `gethostname()` to
+        // a raw IP address (e.g. `192.168.1.9` -> short name `192`). Prefer
+        // the stable Bonjour LocalHostName (which matches Computer Link).
+        Command::new("/usr/sbin/scutil")
+            .args(["--get", "LocalHostName"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
 }
 
 #[cfg(target_os = "macos")]
-fn parse_vm_stat_avail_mib(text: &str) -> Option<u64> {
-    let mut page_size: u64 = 4096;
-    let mut free_pages: u64 = 0;
-    let mut inactive_pages: u64 = 0;
-    let mut speculative_pages: u64 = 0;
-    let mut purgeable_pages: u64 = 0;
-    for line in text.lines() {
-        if let Some(pos) = line.find("page size of ") {
-            if let Some(num) = line[pos + "page size of ".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                page_size = num;
-            }
-        } else if let Some((key, val)) = line.split_once(':') {
-            let pages = val.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
-            match key.trim() {
-                "Pages free" => free_pages = pages,
-                "Pages inactive" => inactive_pages = pages,
-                "Pages speculative" => speculative_pages = pages,
-                "Pages purgeable" => purgeable_pages = pages,
-                _ => {}
-            }
-        }
+fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+    let mut val: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `name` is NUL-terminated and `val` is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut val).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u64>()).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `name` is NUL-terminated and `val` is writable for `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut val).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>()).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    let mut size: usize = 0;
+    // SAFETY: querying required size with null output pointer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 || size > 4096 {
+        return None;
     }
-    let avail_pages = free_pages
-        .saturating_add(inactive_pages)
-        .saturating_add(speculative_pages)
-        .saturating_add(purgeable_pages);
-    (avail_pages > 0).then(|| avail_pages.saturating_mul(page_size) / (1024 * 1024))
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has capacity `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf[..size.min(buf.len())]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(size.min(buf.len()));
+    let s = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
 }
+
+/// Native macOS physical/available memory in MiB using Mach `host_statistics64`
+/// and `sysctlbyname("hw.memsize")` (zero subprocess spawns).
+///
+/// Matches macOS Activity Monitor and `render-worker.py`: subtracts non-purgeable
+/// anonymous (internal) memory, wired memory, and compressed memory from total RAM,
+/// so reclaimable file cache counts as available while inactive anonymous pages do not.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc exposes the native Mach host_statistics64 API.
+pub fn macos_memory_mib() -> (Option<u64>, Option<u64>) {
+    use std::sync::OnceLock;
+    static TOTAL_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+
+    let Some(total_bytes) = *TOTAL_BYTES.get_or_init(|| sysctl_u64(c"hw.memsize")) else {
+        return (None, None);
+    };
+    let total_mib = total_bytes / (1024 * 1024);
+    let page_size = *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf(_SC_PAGESIZE) takes no pointers.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(raw).unwrap_or(16_384).max(1)
+    });
+    // SAFETY: retain one send right for the lifetime of this process.
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+
+    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: HOST_VM_INFO64 writes vm_statistics64 of `HOST_VM_INFO64_COUNT` natural_t words.
+    let rc = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&raw mut stat).cast(),
+            &mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS {
+        return (Some(total_mib), None);
+    }
+    let avail_mib = macos_available_mib(
+        total_bytes,
+        page_size,
+        u64::from(stat.internal_page_count),
+        u64::from(stat.purgeable_count),
+        u64::from(stat.wire_count),
+        u64::from(stat.compressor_page_count),
+    );
+    (Some(total_mib), Some(avail_mib))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_available_mib(
+    total_bytes: u64,
+    page_size: u64,
+    internal_pages: u64,
+    purgeable_pages: u64,
+    wired_pages: u64,
+    compressor_pages: u64,
+) -> u64 {
+    let used_pages = internal_pages
+        .saturating_sub(purgeable_pages)
+        .saturating_add(wired_pages)
+        .saturating_add(compressor_pages);
+    let used_bytes = used_pages.saturating_mul(page_size);
+    total_bytes.saturating_sub(used_bytes) / (1024 * 1024)
+}
+
+/// Native macOS VM memory pressure level via `kern.memorystatus_vm_pressure_level`:
+/// 1 = normal, 2 = warning, 4 = critical. Zero subprocess spawns.
+#[cfg(target_os = "macos")]
+pub fn macos_memory_pressure_level() -> Option<u32> {
+    sysctl_u32(c"kern.memorystatus_vm_pressure_level")
+}
+
+/// Cached macOS CPU/SoC brand string (e.g. `Apple M2`) via `sysctlbyname`.
+#[cfg(target_os = "macos")]
+pub fn macos_chip_brand() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static BRAND: OnceLock<Option<String>> = OnceLock::new();
+    BRAND
+        .get_or_init(|| sysctl_string(c"machdep.cpu.brand_string"))
+        .as_deref()
+}
+
+/// Recommended thread budget for background pool jobs on macOS.
+/// On Apple Silicon, matches the efficiency-core count (`hw.perflevel1.physicalcpu`)
+/// clamped to half the total cores so fanless Macs stay cool and responsive.
+#[cfg(target_os = "macos")]
+pub fn macos_background_threads() -> usize {
+    use std::sync::OnceLock;
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let total = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2);
+        let half = (total / 2).max(1);
+        let eff = sysctl_u32(c"hw.perflevel1.physicalcpu")
+            .map(|n| n as usize)
+            .filter(|&n| n > 0);
+        eff.map_or(half, |e| e.min(half).max(1))
+    })
+}
+
+/// Extra standard binary directories on macOS that non-interactive shells,
+/// `launchd`, and desktop launches often omit from `PATH`.
+#[cfg(target_os = "macos")]
+pub const MACOS_EXTRA_PATH_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/Applications/Blender.app/Contents/MacOS",
+];
 
 #[cfg(test)]
 mod tests {
@@ -369,5 +520,13 @@ mod tests {
         let found = find_in_path_var(&joined, &["computer-link.exe", "cl.exe", "cl.cmd"]);
         assert_eq!(found, Some(d2.path().join("computer-link.exe")));
         Ok(())
+    }
+
+    #[test]
+    fn macos_available_mib_matches_activity_monitor_formula() {
+        // 16 GiB RAM, 16 KiB pages: (470736 - 5212) + 143672 + 125567 = 734763 used pages.
+        let total = 16 * 1024 * 1024 * 1024;
+        let avail = macos_available_mib(total, 16_384, 470_736, 5_212, 143_672, 125_567);
+        assert_eq!(avail, 4903);
     }
 }

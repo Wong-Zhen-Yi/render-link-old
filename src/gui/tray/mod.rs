@@ -18,7 +18,7 @@ use winit::{
 };
 
 use super::{Gui, pool_control::PoolControl, window_options};
-use crate::pool::participation::Status;
+use crate::pool::participation::{JobScope, Status};
 
 mod instance;
 use instance::Instance;
@@ -39,6 +39,7 @@ const POLL: Duration = Duration::from_millis(250);
 enum Action {
     Open,
     Set(bool),
+    SetScope(JobScope),
     Quit,
 }
 
@@ -46,6 +47,7 @@ enum Action {
 pub(super) struct MenuState {
     status: &'static str,
     enabled: Option<bool>,
+    job_scope: Option<JobScope>,
 }
 
 impl MenuState {
@@ -55,16 +57,19 @@ impl MenuState {
             _ if error => "Pool unavailable · Open for details",
             None => "Checking compute pool…",
             Some(s) if s.worker_update_required => "Worker update required",
-            Some(s) => match (s.enabled, s.finishing) {
-                (true, true) => "Pool on · Running jobs",
-                (true, false) => "Pool on · Ready",
-                (false, true) => "Pool off · Finishing jobs",
-                (false, false) => "Pool off · No new jobs",
+            Some(s) => match (s.enabled, s.job_scope.is_simple_only(), s.finishing) {
+                (true, true, true) => "Pool on (Simple only) · Running jobs",
+                (true, true, false) => "Pool on (Simple only) · Ready",
+                (true, false, true) => "Pool on · Running jobs",
+                (true, false, false) => "Pool on · Ready",
+                (false, _, true) => "Pool off · Finishing jobs",
+                (false, _, false) => "Pool off · No new jobs",
             },
         };
         Self {
             status: label,
             enabled: status.filter(|_| !saving && !error).map(|s| s.enabled),
+            job_scope: status.filter(|_| !saving && !error).map(|s| s.job_scope),
         }
     }
 
@@ -74,6 +79,21 @@ impl MenuState {
             Some(false) => "Join compute pool",
             None => "Compute pool",
         }
+    }
+
+    fn scope_toggle(&self) -> &'static str {
+        match self.job_scope {
+            Some(JobScope::SimpleOnly) => "Allow all pool jobs",
+            Some(JobScope::All) => "Simple jobs only (≤2.5 GiB RAM)",
+            None => "Job scope",
+        }
+    }
+
+    fn next_scope(&self) -> Option<JobScope> {
+        self.job_scope.map(|scope| match scope {
+            JobScope::All => JobScope::SimpleOnly,
+            JobScope::SimpleOnly => JobScope::All,
+        })
     }
 }
 
@@ -136,6 +156,7 @@ impl Desktop {
             match action {
                 Action::Open => open = true,
                 Action::Set(enabled) => self.pool.set_enabled(ctx, enabled),
+                Action::SetScope(scope) => self.pool.set_job_scope(ctx, scope),
                 Action::Quit => self.quit = true,
             }
         }
@@ -262,6 +283,8 @@ mod tests {
     fn menu_reports_draining_and_disables_actions_until_status_is_known() {
         let mut status = Status {
             enabled: false,
+            job_scope: JobScope::All,
+            simple_limits: crate::pool::workloads::SimpleJobLimits::DEFAULT,
             finishing: true,
             worker_update_required: false,
         };
@@ -272,6 +295,12 @@ mod tests {
         let running = MenuState::new(Some(&status), false, false);
         assert_eq!(running.status, "Pool on · Running jobs");
         assert_eq!(running.toggle(), "Leave compute pool");
+        assert_eq!(running.next_scope(), Some(JobScope::SimpleOnly));
+        status.job_scope = JobScope::SimpleOnly;
+        let simple = MenuState::new(Some(&status), false, false);
+        assert_eq!(simple.status, "Pool on (Simple only) · Running jobs");
+        assert_eq!(simple.scope_toggle(), "Allow all pool jobs");
+        assert_eq!(simple.next_scope(), Some(JobScope::All));
         assert_eq!(MenuState::new(Some(&status), true, false).enabled, None);
         assert_eq!(MenuState::new(None, false, false).enabled, None);
         assert_eq!(MenuState::new(None, false, true).enabled, None);

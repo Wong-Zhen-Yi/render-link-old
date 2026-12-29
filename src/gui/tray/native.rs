@@ -11,6 +11,7 @@ pub(super) struct Tray {
     status: MenuItem,
     open: MenuItem,
     toggle: MenuItem,
+    scope: MenuItem,
     quit: MenuItem,
     state: MenuState,
 }
@@ -20,6 +21,7 @@ impl Tray {
         let status = MenuItem::new(state.status, false, None);
         let open = MenuItem::new(OPEN, true, None);
         let toggle = MenuItem::new(state.toggle(), state.enabled.is_some(), None);
+        let scope = MenuItem::new(state.scope_toggle(), state.job_scope.is_some(), None);
         let quit = MenuItem::new(QUIT, true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -27,6 +29,7 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &open,
             &toggle,
+            &scope,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -42,6 +45,7 @@ impl Tray {
             status,
             open,
             toggle,
+            scope,
             quit,
             state,
         })
@@ -52,6 +56,8 @@ impl Tray {
         self.status.set_text(state.status);
         self.toggle.set_text(state.toggle());
         self.toggle.set_enabled(state.enabled.is_some());
+        self.scope.set_text(state.scope_toggle());
+        self.scope.set_enabled(state.job_scope.is_some());
         let _ = self
             .icon
             .set_tooltip(Some(format!("Render Link · {}", state.status)));
@@ -78,6 +84,9 @@ impl Tray {
             }
             if event.id() == self.toggle.id() {
                 return self.state.enabled.map(|on| Action::Set(!on));
+            }
+            if event.id() == self.scope.id() {
+                return self.state.next_scope().map(Action::SetScope);
             }
         }
         None

@@ -1,23 +1,101 @@
 //! Scheduling estimates, shared by the CLI, MCP server and load guard.
 //! A kind describes the command's resource needs, not what's installed on a host.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Maximum RAM reservation (MiB) a job may request to qualify as "simple".
+pub const SIMPLE_MAX_RAM_MIB: u64 = 2560;
+/// Maximum VRAM reservation (MiB) a job may request to qualify as "simple".
+pub const SIMPLE_MAX_VRAM_MIB: u64 = 1536;
+
+/// Quantitative limits defining what "simple jobs" means across the scheduler,
+/// load guard, worker script, CLI, MCP server, and desktop monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimpleJobLimits {
+    pub max_ram_mib: u64,
+    pub max_vram_mib: u64,
+    pub allow_whole_gpu: bool,
+    pub allow_unreal: bool,
+}
+
+impl SimpleJobLimits {
+    pub const DEFAULT: Self = Self {
+        max_ram_mib: SIMPLE_MAX_RAM_MIB,
+        max_vram_mib: SIMPLE_MAX_VRAM_MIB,
+        allow_whole_gpu: false,
+        allow_unreal: false,
+    };
+
+    pub const SUMMARY: &'static str =
+        "<= 2,560 MiB RAM, <= 1,536 MiB VRAM, no whole-GPU, no Unreal";
+}
+
+impl Default for SimpleJobLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Workload {
     pub kind: &'static str,
+    pub tier: &'static str,
     pub reserve_ram_mib: u64,
     pub reserve_vram_mib: u64,
     pub jobs: &'static str,
 }
 
+const fn is_unreal_kind(kind: &str) -> bool {
+    let bytes = kind.as_bytes();
+    bytes.len() >= 6
+        && bytes[0] == b'u'
+        && bytes[1] == b'n'
+        && bytes[2] == b'r'
+        && bytes[3] == b'e'
+        && bytes[4] == b'a'
+        && bytes[5] == b'l'
+}
+
 const fn profile(kind: &'static str, ram: u64, vram: u64, jobs: &'static str) -> Workload {
+    let tier = if ram <= SIMPLE_MAX_RAM_MIB && vram <= SIMPLE_MAX_VRAM_MIB && !is_unreal_kind(kind)
+    {
+        "simple"
+    } else {
+        "heavy"
+    };
     Workload {
         kind,
+        tier,
         reserve_ram_mib: ram,
         reserve_vram_mib: vram,
         jobs,
     }
+}
+
+/// Checks whether a job fits within the quantified simple-job limits.
+pub fn check_simple_job(
+    reserve_ram_mib: u64,
+    reserve_vram_mib: u64,
+    whole_gpu: bool,
+    is_unreal: bool,
+) -> Result<(), String> {
+    if is_unreal {
+        return Err("Unreal Engine jobs are excluded in simple-only mode".to_owned());
+    }
+    if whole_gpu {
+        return Err("whole-GPU jobs are excluded in simple-only mode".to_owned());
+    }
+    if reserve_ram_mib > SIMPLE_MAX_RAM_MIB {
+        return Err(format!(
+            "requests {reserve_ram_mib} MiB RAM (simple-job max is {SIMPLE_MAX_RAM_MIB} MiB)"
+        ));
+    }
+    if reserve_vram_mib > SIMPLE_MAX_VRAM_MIB {
+        return Err(format!(
+            "requests {reserve_vram_mib} MiB VRAM (simple-job max is {SIMPLE_MAX_VRAM_MIB} MiB)"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) const PROFILES: &[Workload] = &[
@@ -261,5 +339,43 @@ mod tests {
         assert_eq!(infer_kind(&["blender".into()], Some("Rigging")), "rig");
         assert_eq!(infer_kind(&["ffmpeg".into()], Some("audio")), "audio");
         assert_eq!(infer_kind(&[], Some("customTool")), "customTool");
+    }
+
+    #[test]
+    fn simple_job_limits_quantify_simple_vs_heavy_workloads() {
+        let simple_kinds: Vec<&str> = PROFILES
+            .iter()
+            .filter(|p| p.tier == "simple")
+            .map(|p| p.kind)
+            .collect();
+        let heavy_kinds: Vec<&str> = PROFILES
+            .iter()
+            .filter(|p| p.tier == "heavy")
+            .map(|p| p.kind)
+            .collect();
+        assert_eq!(
+            simple_kinds,
+            vec![
+                "bob", "mesh", "motion", "audio", "encode", "build", "test", "compute"
+            ]
+        );
+        assert_eq!(
+            heavy_kinds,
+            vec![
+                "rig",
+                "render",
+                "bake",
+                "unreal-build",
+                "unreal-headless",
+                "unreal",
+                "llm",
+                "voice"
+            ]
+        );
+        assert!(check_simple_job(SIMPLE_MAX_RAM_MIB, SIMPLE_MAX_VRAM_MIB, false, false).is_ok());
+        assert!(check_simple_job(SIMPLE_MAX_RAM_MIB + 1, 0, false, false).is_err());
+        assert!(check_simple_job(1024, SIMPLE_MAX_VRAM_MIB + 1, false, false).is_err());
+        assert!(check_simple_job(1024, 0, true, false).is_err());
+        assert!(check_simple_job(1024, 0, false, true).is_err());
     }
 }

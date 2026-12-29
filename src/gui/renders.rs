@@ -318,6 +318,7 @@ pub(super) struct RendersView {
     switches: HashMap<String, dashboard::RemoteSwitch>,
     switch_errors: HashMap<String, String>,
     local_enabled: Option<bool>,
+    local_scope: Option<crate::pool::participation::JobScope>,
     last_live_signature: Vec<String>,
     filter: Filter,
     open_jobs: HashSet<String>,
@@ -367,6 +368,7 @@ impl Default for RendersView {
             switches: HashMap::new(),
             switch_errors: HashMap::new(),
             local_enabled: None,
+            local_scope: None,
             last_live_signature: Vec::new(),
             filter: Filter::All,
             open_jobs: HashSet::new(),
@@ -495,13 +497,30 @@ impl Gui {
 
         self.renders.poll_switches();
         // The tray and header check local participation more often than the map.
-        if let Some(enabled) = self.desktop.borrow().pool.enabled()
+        let (local_enabled, local_scope) = {
+            let desktop = self.desktop.borrow();
+            (desktop.pool.enabled(), desktop.pool.job_scope())
+        };
+        let mut local_changed = false;
+        if let Some(enabled) = local_enabled
             && self
                 .renders
                 .local_enabled
                 .replace(enabled)
                 .is_some_and(|old| old != enabled)
         {
+            local_changed = true;
+        }
+        if let Some(scope) = local_scope
+            && self
+                .renders
+                .local_scope
+                .replace(scope)
+                .is_some_and(|old| old != scope)
+        {
+            local_changed = true;
+        }
+        if local_changed {
             self.renders.fast_job.clear();
             self.renders.asked_fast = None;
         }
@@ -2624,6 +2643,7 @@ mod tests {
         GuardSnapshot {
             pool_enabled: Some(true),
             pool_generation: Some(0),
+            job_scope: Some(crate::pool::participation::JobScope::All),
             node: node.into(),
             os: "windows".into(),
             cpu_count: 16,
