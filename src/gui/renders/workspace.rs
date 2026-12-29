@@ -108,7 +108,42 @@ impl Gui {
                 {
                     view.workspace.hide_details = !view.workspace.hide_details;
                 }
-                ui.horizontal(|ui| self.desktop.borrow_mut().pool.show(ui, false));
+                ui.horizontal(|ui| {
+                    let mut desktop = self.desktop.borrow_mut();
+                    desktop.pool.show(ui, false);
+                    let armed = desktop.sleep.is_armed();
+                    let sleep_btn = if armed {
+                        if header.width() >= 960.0 {
+                            Button::new("Cancel sleep")
+                                .icon(Icon::Moon)
+                                .kind(Kind::Outline)
+                                .height(26.0)
+                        } else {
+                            Button::icon_only(Icon::Moon, "Cancel sleep after renders")
+                                .kind(Kind::Outline)
+                                .height(26.0)
+                        }
+                    } else if header.width() >= 1080.0 {
+                        Button::new("Sleep after renders")
+                            .icon(Icon::Moon)
+                            .height(26.0)
+                    } else {
+                        Button::icon_only(Icon::Moon, "Sleep after renders").height(26.0)
+                    };
+                    let tip = if armed {
+                        desktop
+                            .sleep
+                            .status_text(Instant::now())
+                            .unwrap_or_else(|| "Cancel scheduled sleep".to_owned())
+                    } else {
+                        "Pause new pool jobs and put this computer to sleep once all local renders finish (30 s countdown).".to_owned()
+                    };
+                    if ui.add(sleep_btn).on_hover_text(tip).clicked() {
+                        let ctx = ui.ctx().clone();
+                        let desktop = &mut *desktop;
+                        desktop.sleep.toggle(&ctx, &mut desktop.pool);
+                    }
+                });
                 if !matches!(view.page, Page::Settings | Page::Jobs) {
                     refresh = ui
                         .add(Button::icon_only(Icon::Refresh, "Refresh pool"))
@@ -443,14 +478,19 @@ impl RendersView {
                     return;
                 };
                 let is_local = name == local;
-                if is_local { ui.weak("This computer"); }
+                let peer = self.peers.iter().find(|p| p.device == name);
+                let is_configured = is_local || peer.is_some_and(|p| p.configured);
+                if is_local {
+                    ui.weak("This computer");
+                } else if !is_configured {
+                    ui.weak("Discovered on Tailscale · View-only");
+                }
                 metric(ui, "System", &s.os);
                 if let Some(usage) = s.cpu_percent.filter(|&v| v <= 100) {
                     metric(ui, "CPU usage", &format!("{usage}%"));
                 }
                 if s.cpu_count > 0 { metric(ui, "CPU threads", &s.cpu_count.to_string()); }
-                if let Some(peer) = self.peers.iter().find(|p| p.device == name)
-                    && let Some(time) = peer.response {
+                if let Some(time) = peer.and_then(|p| p.response) {
                     metric(ui, "Response", &format!("{} ms", time.as_millis()));
                 }
                 let current_scope = if is_local {
@@ -459,31 +499,43 @@ impl RendersView {
                     s.job_scope
                 };
                 if let Some(scope) = current_scope {
-                    let saving = if is_local {
-                        pool.saving()
-                    } else {
-                        self.switches.contains_key(&name)
-                    };
                     ui.separator();
                     ui.strong("Job scope");
-                    let mut simple_only = scope.is_simple_only();
-                    if ui
-                        .add_enabled(
-                            !saving,
-                            widgets::switch(&mut simple_only, "Simple jobs only"),
-                        )
-                        .on_hover_text(format!(
-                            "Restrict {} to simple jobs ({}).",
-                            name,
-                            crate::pool::workloads::SimpleJobLimits::SUMMARY
-                        ))
-                        .changed()
-                    {
-                        scope_change = Some(if simple_only {
-                            crate::pool::participation::JobScope::SimpleOnly
+                    if is_configured {
+                        let saving = if is_local {
+                            pool.saving()
                         } else {
-                            crate::pool::participation::JobScope::All
-                        });
+                            self.switches.contains_key(&name)
+                        };
+                        let mut simple_only = scope.is_simple_only();
+                        if ui
+                            .add_enabled(
+                                !saving,
+                                widgets::switch(&mut simple_only, "Simple jobs only"),
+                            )
+                            .on_hover_text(format!(
+                                "Restrict {} to simple jobs ({}).",
+                                name,
+                                crate::pool::workloads::SimpleJobLimits::SUMMARY
+                            ))
+                            .changed()
+                        {
+                            scope_change = Some(if simple_only {
+                                crate::pool::participation::JobScope::SimpleOnly
+                            } else {
+                                crate::pool::participation::JobScope::All
+                            });
+                        }
+                    } else {
+                        metric(
+                            ui,
+                            "Accepted",
+                            if scope.is_simple_only() {
+                                "Simple jobs only"
+                            } else {
+                                "All jobs"
+                            },
+                        );
                     }
                     ui.add(
                         egui::Label::new(

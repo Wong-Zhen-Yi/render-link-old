@@ -12,6 +12,7 @@ pub(super) struct Tray {
     open: MenuItem,
     toggle: MenuItem,
     scope: MenuItem,
+    sleep: MenuItem,
     quit: MenuItem,
     state: MenuState,
 }
@@ -22,6 +23,7 @@ impl Tray {
         let open = MenuItem::new(OPEN, true, None);
         let toggle = MenuItem::new(state.toggle(), state.enabled.is_some(), None);
         let scope = MenuItem::new(state.scope_toggle(), state.job_scope.is_some(), None);
+        let sleep = MenuItem::new(state.sleep_toggle(), true, None);
         let quit = MenuItem::new(QUIT, true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -30,6 +32,7 @@ impl Tray {
             &open,
             &toggle,
             &scope,
+            &sleep,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -46,6 +49,7 @@ impl Tray {
             open,
             toggle,
             scope,
+            sleep,
             quit,
             state,
         })
@@ -58,6 +62,7 @@ impl Tray {
         self.toggle.set_enabled(state.enabled.is_some());
         self.scope.set_text(state.scope_toggle());
         self.scope.set_enabled(state.job_scope.is_some());
+        self.sleep.set_text(state.sleep_toggle());
         let _ = self
             .icon
             .set_tooltip(Some(format!("Render Link · {}", state.status)));
@@ -87,6 +92,9 @@ impl Tray {
             }
             if event.id() == self.scope.id() {
                 return self.state.next_scope().map(Action::SetScope);
+            }
+            if event.id() == self.sleep.id() {
+                return Some(Action::ToggleSleep);
             }
         }
         None

@@ -74,6 +74,10 @@ enum Command {
     },
     /// Serve Render Link tools to coding agents over MCP on stdin and stdout.
     Mcp,
+    /// Internal Windows sleep helper spawned in a short-lived child process.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsSuspend,
     /// Backwards-compatible alias for `rl <subcommand>`.
     #[command(hide = true)]
     Pool {
@@ -133,6 +137,8 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
         Command::Update { check, json } => cli::update(check, json),
         Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
+        #[cfg(windows)]
+        Command::WindowsSuspend => util::suspend_windows(),
         Command::Pool { command } | Command::Direct(command) => {
             let code = pool_runtime()?.block_on(pool::main(command))?;
             std::process::exit(code);

@@ -102,6 +102,7 @@ impl ksni::Tray for Item {
                 self.state.scope_toggle(),
                 self.state.next_scope().map(Action::SetScope),
             ),
+            Self::entry(self.state.sleep_toggle(), Some(Action::ToggleSleep)),
             MenuItem::Separator,
             Self::entry(QUIT, Some(Action::Quit)),
         ]

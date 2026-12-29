@@ -40,6 +40,8 @@ pub enum Icon {
     Home,
     Drive,
     Check,
+    /// A crescent moon, for sleeping after renders finish.
+    Moon,
     /// An arrow into a tray, for downloading an update.
     Update,
 }
@@ -217,6 +219,23 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Check => {
             path(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)]);
+        }
+        Icon::Moon => {
+            let outer: Vec<_> = (0..=14)
+                .map(|i| {
+                    let angle = (50.0 + 225.0 * i as f32 / 14.0_f32).to_radians();
+                    (12.5 + 8.0 * angle.cos(), 12.0 + 8.0 * angle.sin())
+                })
+                .collect();
+            let inner: Vec<_> = (0..=10)
+                .map(|i| {
+                    let angle = (255.0 - 150.0 * i as f32 / 10.0_f32).to_radians();
+                    (15.5 + 6.2 * angle.cos(), 10.2 + 6.2 * angle.sin())
+                })
+                .collect();
+            let mut pts = outer;
+            pts.extend(inner);
+            path(&pts);
         }
         Icon::Update => {
             path(&[(12.0, 3.5), (12.0, 14.5)]);

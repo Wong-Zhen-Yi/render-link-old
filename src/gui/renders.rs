@@ -39,6 +39,8 @@ use crate::util::open_in_file_manager;
 
 /// Maximum number of image records indexed separately from the object gallery.
 const MAX_FRAMES: usize = 512;
+/// Minimum interval between automatic Tailscale peer discovery refreshes.
+const TAILSCALE_DISCOVERY_TTL: Duration = Duration::from_secs(30);
 /// Minimum interval between automatic remote SSH `list_jobs` refreshes when
 /// live guard run IDs change.
 const REMOTE_AUTO_DEBOUNCE: Duration = Duration::from_secs(10);
@@ -177,6 +179,7 @@ struct DetectedProcessItem {
 
 struct FastSnapshot {
     peers: Vec<dashboard::Peer>,
+    discovered_devices: Option<Vec<crate::transport::PeerDevice>>,
     latest_join: Option<crate::pool::membership::Join>,
     config_error: Option<String>,
     guards: HashMap<String, GuardSnapshot>,
@@ -296,6 +299,9 @@ pub(super) struct RendersView {
     workspace: workspace::Workspace,
     preferences: Preferences,
     peers: Vec<dashboard::Peer>,
+    discovered_devices: Vec<crate::transport::PeerDevice>,
+    discovered_at: Option<Instant>,
+    seen_discovered: HashSet<String>,
     latest_join: Option<crate::pool::membership::Join>,
     config_error: Option<String>,
     selected_node: Option<String>,
@@ -340,6 +346,9 @@ impl Default for RendersView {
             workspace: workspace::Workspace::default(),
             preferences: Preferences::default(),
             peers: Vec::new(),
+            discovered_devices: Vec::new(),
+            discovered_at: None,
+            seen_discovered: HashSet::new(),
             latest_join: None,
             config_error: None,
             selected_node: None,
@@ -409,6 +418,15 @@ impl Gui {
             self.renders.guards = snap.guards;
             self.renders.confirm_switches();
             self.renders.local_jobs = snap.local_jobs;
+            if let Some(devices) = snap.discovered_devices {
+                self.renders.discovered_devices = devices;
+                self.renders.discovered_at = Some(Instant::now());
+            }
+            for peer in &snap.peers {
+                if !peer.configured && peer.response.is_some() {
+                    self.renders.seen_discovered.insert(peer.device.clone());
+                }
+            }
             self.renders.peers = snap.peers;
             self.renders.latest_join = snap.latest_join;
             self.renders.config_error = snap.config_error;
@@ -534,20 +552,35 @@ impl Gui {
             self.spawn_remote_jobs_fetch(ctx);
         }
 
-        let inactive = ctx
-            .input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let refresh_every = if focused {
+            self.renders.preferences.interval()
+        } else {
+            self.renders
+                .preferences
+                .interval()
+                .max(Duration::from_secs(5))
+        };
         let due_fast = force_remote
             || self
                 .renders
                 .asked_fast
-                .is_none_or(|at| at.elapsed() >= self.renders.preferences.interval());
-        if inactive || self.renders.fast_job.is_running() || !due_fast {
+                .is_none_or(|at| at.elapsed() >= refresh_every);
+        if minimized || self.renders.fast_job.is_running() || !due_fast {
             return;
         }
         self.renders.asked_fast = Some(Instant::now());
         let me = self.local_device_name().to_ascii_lowercase();
         let port = self.guard_port;
         let existing_remote = self.renders.remote_jobs.clone();
+        let refresh_discovery = force_remote
+            || self
+                .renders
+                .discovered_at
+                .is_none_or(|at| at.elapsed() >= TAILSCALE_DISCOVERY_TTL);
+        let cached_devices = self.renders.discovered_devices.clone();
+        let seen_discovered = self.renders.seen_discovered.clone();
         self.renders.fast_job = BgTask::spawn(self.rt.handle(), ctx, async move {
             let local_name = me.clone();
             let mut asks = tokio::task::JoinSet::new();
@@ -559,22 +592,6 @@ impl Gui {
                     .as_ref()
                     .map(|c| c.remote_staging_root.clone())
                     .unwrap_or_else(|| "rl-renders".to_owned());
-                let peers: Vec<dashboard::Peer> = cfg
-                    .as_ref()
-                    .map(|c| {
-                        c.workers
-                            .iter()
-                            .filter(|w| w.enabled && !c.is_excluded(&w.name))
-                            .filter(|w| !w.device.eq_ignore_ascii_case(&local_name))
-                            .map(|w| dashboard::Peer {
-                                device: w.device.to_ascii_lowercase(),
-                                alias: w.name.clone(),
-                                os: w.os.clone(),
-                                response: None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let remote_worker_count = cfg
                     .as_ref()
                     .map(|c| {
@@ -602,11 +619,20 @@ impl Gui {
                     objects,
                     staging_root,
                     remote_worker_count,
-                    peers,
+                    cfg,
                     config_error,
                 )
             });
 
+            let discovery_handle = async {
+                if refresh_discovery {
+                    crate::transport::discover_devices(Duration::from_secs(5)).await
+                } else {
+                    None
+                }
+            };
+
+            let (local_res, fresh_devices) = tokio::join!(local_handle, discovery_handle);
             let (
                 local_guard,
                 targets,
@@ -614,9 +640,9 @@ impl Gui {
                 objects,
                 staging_root,
                 remote_worker_count,
-                peers,
+                cfg,
                 config_error,
-            ) = local_handle.await.unwrap_or_else(|_| {
+            ) = local_res.unwrap_or_else(|_| {
                 (
                     guard::local_snapshot(),
                     HashMap::new(),
@@ -627,18 +653,24 @@ impl Gui {
                     Vec::new(),
                     "rl-renders".to_owned(),
                     0,
-                    Vec::new(),
+                    None,
                     Some("Local pool check interrupted".to_owned()),
                 )
             });
 
-            for mut peer in peers {
+            let active_devices = fresh_devices.as_deref().unwrap_or(&cached_devices);
+            let candidates = discover_monitor_peers(cfg.as_ref(), &me, active_devices);
+
+            for (mut peer, probe_host) in candidates {
                 asks.spawn(async move {
                     let start = Instant::now();
-                    let snap = tokio::time::timeout(
-                        guard::PROBE_TIMEOUT,
-                        guard::fetch_remote_snapshot(&peer.device, port),
-                    )
+                    let snap = tokio::time::timeout(guard::PROBE_TIMEOUT, async {
+                        if let Some(host) = probe_host.as_deref() {
+                            guard::fetch_snapshot_at(host, &peer.device, port).await
+                        } else {
+                            guard::fetch_remote_snapshot(&peer.device, port).await
+                        }
+                    })
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -655,8 +687,17 @@ impl Gui {
             };
             guards.insert(key.clone(), local_guard);
             let mut peers = Vec::new();
-            for (peer, snap) in asks.join_all().await {
+            for (mut peer, snap) in asks.join_all().await {
                 if let Some(mut snap) = snap {
+                    if !peer.configured {
+                        let node_key = crate::transport::hint_key(&snap.node);
+                        if !node_key.is_empty() && node_key != key {
+                            peer.device = node_key;
+                        }
+                        if !snap.os.is_empty() {
+                            peer.os = snap.os.clone();
+                        }
+                    }
                     // A matching local submission identifies the sender on older workers.
                     for (id, sender) in snap
                         .running
@@ -678,16 +719,24 @@ impl Gui {
                         }
                     }
                     guards.insert(peer.device.clone(), snap);
+                    peers.push(peer);
+                } else if peer.configured || seen_discovered.contains(&peer.device) {
+                    peers.push(peer);
                 }
-                peers.push(peer);
             }
-            peers.sort_by(|a, b| a.device.cmp(&b.device));
+            peers.sort_by(|a, b| {
+                a.device
+                    .cmp(&b.device)
+                    .then_with(|| b.configured.cmp(&a.configured))
+            });
+            peers.dedup_by(|a, b| a.device == b.device);
 
             FastSnapshot {
                 latest_join: crate::pool::membership::changes(None)
                     .ok()
                     .and_then(|mut c| c.joins.pop()),
                 peers,
+                discovered_devices: fresh_devices,
                 config_error,
                 guards,
                 local_jobs,
@@ -772,15 +821,25 @@ impl Gui {
         let recent_jobs: Vec<&PoolJobItem> = pool_jobs.iter().filter(|j| !j.is_active()).collect();
         let has_live = !active_jobs.is_empty() || !detected.is_empty();
 
-        // Low-resource repaint policy: tick at 1 Hz only while live work is
-        // running and the window is focused; otherwise wake on the 5 s refresh.
-        if ctx
-            .input(|i| i.viewport().minimized != Some(true) && i.viewport().focused != Some(false))
-        {
-            let wake_in = if has_live {
+        // Low-resource repaint policy: tick at 1 Hz while live work is running
+        // and focused, or at a gentler cadence while visible and unfocused so
+        // the monitor never freezes out of date behind another window.
+        let (minimized, focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized == Some(true),
+                i.viewport().focused != Some(false),
+            )
+        });
+        if !minimized {
+            let wake_in = if has_live && focused {
                 Duration::from_secs(1)
-            } else {
+            } else if focused {
                 self.renders.preferences.interval()
+            } else {
+                self.renders
+                    .preferences
+                    .interval()
+                    .max(Duration::from_secs(5))
             };
             ctx.request_repaint_after(wake_in);
         }
@@ -796,6 +855,72 @@ impl Gui {
         );
         ui.set_clip_rect(inner.intersect(ui.clip_rect()));
         let ui = &mut ui;
+
+        // Optional sleep-after-renders countdown/status banner.
+        {
+            let mut cancel_sleep = false;
+            let mut dismiss_sleep_err = false;
+            let (sleep_status, sleep_err) = {
+                let desktop = self.desktop.borrow();
+                (
+                    desktop.sleep.status_text(Instant::now()),
+                    desktop.sleep.error().map(str::to_owned),
+                )
+            };
+            if let Some(status) = sleep_status {
+                egui::Frame::NONE
+                    .fill(theme::AMBER_SOFT)
+                    .stroke(Stroke::new(1.0, theme::AMBER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            widgets::icon(ui, Icon::Moon, 15.0, theme::AMBER);
+                            ui.label(
+                                RichText::new(status)
+                                    .font(theme::semibold(12.0))
+                                    .color(theme::AMBER),
+                            );
+                            ui.weak("· New pool jobs paused");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(Button::new("Cancel sleep").height(24.0)).clicked() {
+                                        cancel_sleep = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            } else if let Some(err) = sleep_err {
+                egui::Frame::NONE
+                    .fill(theme::RED_SOFT)
+                    .stroke(Stroke::new(1.0, theme::RED))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(theme::RED, err);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(Button::new("Dismiss").height(24.0)).clicked() {
+                                        dismiss_sleep_err = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            if cancel_sleep {
+                self.desktop.borrow_mut().sleep.cancel();
+            }
+            if dismiss_sleep_err {
+                self.desktop.borrow_mut().sleep.clear_error();
+            }
+        }
 
         if self.renders.page == Page::Settings {
             self.renders
@@ -2025,6 +2150,124 @@ fn paint_object_card(
     }
 }
 
+fn discover_monitor_peers(
+    cfg: Option<&PoolConfig>,
+    local_name: &str,
+    devices: &[crate::transport::PeerDevice],
+) -> Vec<(dashboard::Peer, Option<String>)> {
+    use std::net::IpAddr;
+
+    let mut out = Vec::new();
+    let mut known_keys = HashSet::new();
+    let local_key = crate::transport::hint_key(local_name);
+    if !local_key.is_empty() {
+        known_keys.insert(local_key);
+    }
+
+    if let Some(c) = cfg {
+        for excluded in &c.excluded {
+            known_keys.insert(crate::transport::hint_key(excluded));
+        }
+        for w in &c.workers {
+            let dev_key = crate::transport::hint_key(&w.device);
+            let alias_key = crate::transport::hint_key(&w.name);
+            if !w.enabled || c.is_excluded(&w.name) || c.is_excluded(&w.device) {
+                known_keys.insert(dev_key);
+                known_keys.insert(alias_key);
+                continue;
+            }
+            if known_keys.contains(&dev_key) {
+                continue;
+            }
+            known_keys.insert(dev_key.clone());
+            known_keys.insert(alias_key);
+            if let Some(host) = &w.host {
+                known_keys.insert(crate::transport::hint_key(host));
+                if let Ok(ip) = host.trim().parse::<IpAddr>() {
+                    known_keys.insert(ip.to_string());
+                }
+            }
+            out.push((
+                dashboard::Peer {
+                    device: w.device.to_ascii_lowercase(),
+                    alias: w.name.clone(),
+                    os: w.os.clone(),
+                    response: None,
+                    configured: true,
+                },
+                None,
+            ));
+        }
+    }
+
+    for d in devices {
+        if !d.online || d.path == "offline" {
+            continue;
+        }
+        let os = d.os.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        if matches!(os.as_str(), "ios" | "android") {
+            continue;
+        }
+        let Some(addr_str) = d.address.as_deref().map(str::trim) else {
+            continue;
+        };
+        let Ok(ip) = addr_str.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_loopback() {
+            continue;
+        }
+        let ip_str = ip.to_string();
+        let raw_key = crate::transport::hint_key(&d.name);
+        let dns_key = d
+            .dns_name
+            .as_deref()
+            .map(crate::transport::hint_key)
+            .filter(|s| !s.is_empty());
+        if known_keys.contains(&ip_str)
+            || known_keys.contains(&raw_key)
+            || dns_key.as_ref().is_some_and(|k| known_keys.contains(k))
+        {
+            known_keys.insert(ip_str);
+            known_keys.insert(raw_key);
+            if let Some(k) = dns_key {
+                known_keys.insert(k);
+            }
+            continue;
+        }
+        let clean_raw = !raw_key.is_empty()
+            && raw_key != "localhost"
+            && raw_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let display = if clean_raw {
+            raw_key.clone()
+        } else {
+            dns_key.clone().unwrap_or_else(|| raw_key.clone())
+        };
+        if display.is_empty() {
+            continue;
+        }
+        known_keys.insert(ip_str.clone());
+        known_keys.insert(raw_key);
+        known_keys.insert(display.clone());
+        if let Some(k) = dns_key {
+            known_keys.insert(k);
+        }
+        out.push((
+            dashboard::Peer {
+                device: display,
+                alias: String::new(),
+                os,
+                response: None,
+                configured: false,
+            },
+            Some(ip_str),
+        ));
+    }
+    out
+}
+
 fn live_signature(guards: &HashMap<String, GuardSnapshot>) -> Vec<String> {
     let mut sig = Vec::new();
     for (node, snap) in guards {
@@ -2878,6 +3121,7 @@ mod tests {
             alias: "studio".into(),
             os: "windows".into(),
             response: None,
+            configured: true,
         });
         assert_eq!(app.renders.page, Page::Connections);
         assert!(app.renders.on_node("STUDIO", "peer"));
@@ -2968,5 +3212,62 @@ mod tests {
             texts.iter().any(|t| t == "chair.glb"),
             "expected rendered object card; got {texts:?}"
         );
+    }
+
+    #[test]
+    fn discover_monitor_peers_includes_online_tailscale_desktops_without_pool_json() {
+        let devices = vec![
+            crate::transport::PeerDevice {
+                name: "Windows-PC".into(),
+                dns_name: Some("windows-pc.tailnet.ts.net".into()),
+                address: Some("100.84.147.92".into()),
+                os: Some("windows".into()),
+                online: true,
+                path: "direct".into(),
+            },
+            crate::transport::PeerDevice {
+                name: "wong2014-MS-7D14".into(),
+                dns_name: Some("wong2014-ms-7d14.tailnet.ts.net".into()),
+                address: Some("100.86.235.83".into()),
+                os: Some("linux".into()),
+                online: true,
+                path: "direct".into(),
+            },
+            crate::transport::PeerDevice {
+                name: "Wong\u{2019}s MacBook Air".into(),
+                dns_name: Some("wongs-macbook-air.tailnet.ts.net".into()),
+                address: Some("100.78.134.53".into()),
+                os: Some("macOS".into()),
+                online: true,
+                path: "direct".into(),
+            },
+            crate::transport::PeerDevice {
+                name: "localhost".into(),
+                dns_name: Some("iphone-15.tailnet.ts.net".into()),
+                address: Some("100.95.114.15".into()),
+                os: Some("iOS".into()),
+                online: true,
+                path: "tailscale".into(),
+            },
+            crate::transport::PeerDevice {
+                name: "RBN".into(),
+                dns_name: Some("rbn.tailnet.ts.net".into()),
+                address: Some("100.126.31.26".into()),
+                os: Some("windows".into()),
+                online: false,
+                path: "offline".into(),
+            },
+        ];
+
+        let peers = discover_monitor_peers(None, "windows-pc", &devices);
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].0.device, "wong2014-ms-7d14");
+        assert_eq!(peers[0].0.os, "linux");
+        assert!(!peers[0].0.configured);
+        assert_eq!(peers[0].1.as_deref(), Some("100.86.235.83"));
+        assert_eq!(peers[1].0.device, "wongs-macbook-air");
+        assert_eq!(peers[1].0.os, "macos");
+        assert!(!peers[1].0.configured);
+        assert_eq!(peers[1].1.as_deref(), Some("100.78.134.53"));
     }
 }

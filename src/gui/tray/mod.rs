@@ -40,6 +40,7 @@ enum Action {
     Open,
     Set(bool),
     SetScope(JobScope),
+    ToggleSleep,
     Quit,
 }
 
@@ -48,28 +49,52 @@ pub(super) struct MenuState {
     status: &'static str,
     enabled: Option<bool>,
     job_scope: Option<JobScope>,
+    sleep_armed: bool,
 }
 
 impl MenuState {
     pub(super) fn new(status: Option<&Status>, saving: bool, error: bool) -> Self {
-        let label = match status {
-            _ if saving => "Updating compute pool…",
-            _ if error => "Pool unavailable · Open for details",
-            None => "Checking compute pool…",
-            Some(s) if s.worker_update_required => "Worker update required",
-            Some(s) => match (s.enabled, s.job_scope.is_simple_only(), s.finishing) {
-                (true, true, true) => "Pool on (Simple only) · Running jobs",
-                (true, true, false) => "Pool on (Simple only) · Ready",
-                (true, false, true) => "Pool on · Running jobs",
-                (true, false, false) => "Pool on · Ready",
-                (false, _, true) => "Pool off · Finishing jobs",
-                (false, _, false) => "Pool off · No new jobs",
-            },
+        Self::with_sleep(status, saving, error, None, false)
+    }
+
+    pub(super) fn with_sleep(
+        status: Option<&Status>,
+        saving: bool,
+        error: bool,
+        sleep_status: Option<&'static str>,
+        sleep_armed: bool,
+    ) -> Self {
+        let label = if let Some(sleep_label) = sleep_status {
+            sleep_label
+        } else {
+            match status {
+                _ if saving => "Updating compute pool…",
+                _ if error => "Pool unavailable · Open for details",
+                None => "Checking compute pool…",
+                Some(s) if s.worker_update_required => "Worker update required",
+                Some(s) => match (s.enabled, s.job_scope.is_simple_only(), s.finishing) {
+                    (true, true, true) => "Pool on (Simple only) · Running jobs",
+                    (true, true, false) => "Pool on (Simple only) · Ready",
+                    (true, false, true) => "Pool on · Running jobs",
+                    (true, false, false) => "Pool on · Ready",
+                    (false, _, true) => "Pool off · Finishing jobs",
+                    (false, _, false) => "Pool off · No new jobs",
+                },
+            }
         };
         Self {
             status: label,
             enabled: status.filter(|_| !saving && !error).map(|s| s.enabled),
             job_scope: status.filter(|_| !saving && !error).map(|s| s.job_scope),
+            sleep_armed,
+        }
+    }
+
+    fn sleep_toggle(&self) -> &'static str {
+        if self.sleep_armed {
+            "Cancel sleep after renders"
+        } else {
+            "Sleep after renders"
         }
     }
 
@@ -129,6 +154,7 @@ pub(super) fn icon() -> egui::IconData {
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) pool: PoolControl,
+    pub(super) sleep: super::sleep::SleepAfterRenders,
     pub(super) updates: super::updates::Updates,
     instance: Option<Instance>,
     tray: Option<platform::Tray>,
@@ -137,6 +163,16 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
+    fn menu_state(&self) -> MenuState {
+        let base = self.pool.tray_state();
+        let now = Instant::now();
+        MenuState {
+            status: self.sleep.tray_status(now).unwrap_or(base.status),
+            sleep_armed: self.sleep.is_armed(),
+            ..base
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context, visible: bool) -> bool {
         if self.instance.as_ref().is_some_and(Instance::closing) {
             self.quit = true;
@@ -148,26 +184,35 @@ impl Desktop {
             return false;
         }
         self.pool.poll(ctx);
+        self.sleep.poll(ctx, &mut self.pool);
         let mut open = self.instance.as_ref().is_some_and(Instance::take_request);
-        let Some(tray) = &mut self.tray else {
+        let mut actions = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(action) = tray.next() {
+                actions.push(action);
+            }
+        } else {
             return open;
-        };
-        while let Some(action) = tray.next() {
+        }
+        for action in actions {
             match action {
                 Action::Open => open = true,
                 Action::Set(enabled) => self.pool.set_enabled(ctx, enabled),
                 Action::SetScope(scope) => self.pool.set_job_scope(ctx, scope),
+                Action::ToggleSleep => self.sleep.toggle(ctx, &mut self.pool),
                 Action::Quit => self.quit = true,
             }
         }
-        let state = self.pool.tray_state();
-        if self.last != Some(state) {
-            tray.update(state);
-            self.last = Some(state);
-        }
-        if tray.closed() {
-            self.tray = None;
-            open = true;
+        let state = self.menu_state();
+        if let Some(tray) = &mut self.tray {
+            if self.last != Some(state) {
+                tray.update(state);
+                self.last = Some(state);
+            }
+            if tray.closed() {
+                self.tray = None;
+                open = true;
+            }
         }
         open
     }
@@ -197,7 +242,7 @@ impl ApplicationHandler<UserEvent> for Idle {
         let mut desktop = self.desktop.borrow_mut();
         // The native menu bar can only be created after AppKit has started.
         if desktop.tray.is_none() {
-            match platform::Tray::new(desktop.pool.tray_state()) {
+            match platform::Tray::new(desktop.menu_state()) {
                 Ok(tray) => desktop.tray = Some(tray),
                 Err(e) => {
                     log::warn!("Tray unavailable, opening the monitor instead: {e:#}");

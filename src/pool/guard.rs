@@ -1830,8 +1830,14 @@ impl GuardMonitor {
             Some((at, sample)) if at.elapsed() < GPU_SAMPLE_EVERY && !needs_gpu => sample.clone(),
             Some((at, sample)) if at.elapsed() < Duration::from_secs(6) => sample.clone(),
             _ => {
-                // Only invoke nvidia-smi if GPU jobs exist or we haven't sampled yet.
-                if needs_gpu || self.gpu_cache.is_none() {
+                // Re-sample when GPU jobs exist, on first tick, or after the 30s
+                // idle TTL expires on machines that have an NVIDIA GPU so VRAM
+                // readings recover promptly once a render finishes.
+                let had_gpu = self
+                    .gpu_cache
+                    .as_ref()
+                    .is_some_and(|(_, s)| s.name.is_some());
+                if needs_gpu || self.gpu_cache.is_none() || had_gpu {
                     let s = sample_nvidia_gpu();
                     self.gpu_cache = Some((Instant::now(), s.clone()));
                     s
@@ -2131,7 +2137,7 @@ pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnaps
     fetch_snapshot_at(&host, device, port).await
 }
 
-pub(super) async fn fetch_snapshot_at(
+pub(crate) async fn fetch_snapshot_at(
     host: &str,
     device: &str,
     port: u16,

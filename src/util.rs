@@ -225,6 +225,98 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Puts this computer to sleep across Windows, Linux, and macOS.
+pub fn suspend_computer() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let (program, args): (PathBuf, &[&str]) = (
+        PathBuf::from("systemctl"),
+        &["--no-ask-password", "suspend"],
+    );
+    #[cfg(target_os = "macos")]
+    let (program, args): (PathBuf, &[&str]) = (PathBuf::from("/usr/bin/pmset"), &["sleepnow"]);
+    #[cfg(windows)]
+    let (program, args): (PathBuf, &[&str]) = (current_exe(), &["windows-suspend"]);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        bail!("Putting this computer to sleep is supported on Windows, Linux, and macOS");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut command = Command::new(&program);
+        command.args(args).stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        let output = command
+            .output()
+            .with_context(|| format!("could not run {}", program.display()))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{} failed ({}): {}",
+            program.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+}
+
+/// Runs in a short-lived child process on Windows so enabling
+/// `SeShutdownPrivilege` does not alter the desktop process's token.
+#[cfg(windows)]
+pub fn suspend_windows() -> Result<()> {
+    use std::io::Error;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Power::SetSuspendState;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Win32 calls receive valid pointers/buffers and OwnedHandle closes the token.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+            return Err(Error::last_os_error()).context("could not open the power command's token");
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(null(), SE_SHUTDOWN_NAME, &mut luid) == 0 {
+            return Err(Error::last_os_error()).context("could not look up SeShutdownPrivilege");
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let adjusted = AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &privileges,
+            0,
+            null_mut(),
+            null_mut(),
+        );
+        // AdjustTokenPrivileges can succeed while still reporting ERROR_NOT_ALL_ASSIGNED.
+        if adjusted == 0 || GetLastError() != ERROR_SUCCESS {
+            return Err(Error::last_os_error()).context("could not enable SeShutdownPrivilege");
+        }
+        if !SetSuspendState(false, false, false) {
+            return Err(Error::last_os_error()).context("Windows refused to sleep");
+        }
+    }
+    Ok(())
+}
+
 /// Best-effort local hostname (short form).
 pub fn local_hostname() -> String {
     #[cfg(target_os = "macos")]

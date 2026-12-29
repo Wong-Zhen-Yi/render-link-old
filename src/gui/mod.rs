@@ -4,6 +4,7 @@
 
 mod pool_control;
 mod renders;
+mod sleep;
 mod task;
 mod theme;
 mod tray;
@@ -36,13 +37,29 @@ pub fn run_tray() -> Result<()> {
     start(true, false)
 }
 
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [1240.0, 760.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 460.0];
+
+fn clamp_initial_viewport(vb: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let min = vb
+        .min_inner_size
+        .unwrap_or(egui::Vec2::from(MIN_WINDOW_SIZE));
+    let size = match vb.inner_size {
+        Some(s) if s.x.is_finite() && s.y.is_finite() => s.max(min),
+        _ => egui::Vec2::from(DEFAULT_WINDOW_SIZE).max(min),
+    };
+    vb.with_inner_size(size).with_min_inner_size(min)
+}
+
 fn window_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Render Link")
             .with_icon(tray::icon())
-            .with_inner_size([1240.0, 760.0])
-            .with_min_inner_size([640.0, 460.0]),
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
+        persist_window: true,
+        window_builder: Some(Box::new(clamp_initial_viewport)),
         ..Default::default()
     }
 }

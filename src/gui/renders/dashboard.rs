@@ -63,11 +63,13 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct Peer {
     pub(super) device: String,
     pub(super) alias: String,
     pub(super) os: String,
     pub(super) response: Option<Duration>,
+    pub(super) configured: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -389,10 +391,13 @@ impl RendersView {
             let body = rect.shrink(15.0);
             let os = snap.map_or(os, |s| s.os.as_str());
             let is_local = name == local;
+            let is_configured = self.peers.iter().any(|p| p.device == name && p.configured);
             let enabled = if is_local {
                 pool.enabled()
-            } else {
+            } else if is_configured {
                 snap.and_then(|s| s.pool_enabled)
+            } else {
+                None
             };
             let saving = if is_local {
                 pool.saving()
@@ -891,6 +896,7 @@ mod tests {
             alias: "studio".into(),
             os: "windows".into(),
             response: None,
+            configured: true,
         });
         view.selected_node = Some("local".into());
         view.guards
@@ -958,6 +964,7 @@ mod tests {
                     alias: format!("alias-{name}"),
                     os: "linux".into(),
                     response: None,
+                    configured: true,
                 });
             }
         }
