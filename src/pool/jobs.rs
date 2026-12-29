@@ -533,6 +533,7 @@ async fn submit_remote_worker(
     };
     let spec = json!({
         "job_name": job_id,
+        "submitted_by": crate::util::local_hostname(),
         "run_id": run_id,
         "owner": res.owner,
         "priority": res.priority,
@@ -1513,12 +1514,13 @@ fn merge_local_guard_jobs(
 
 /// Fast, purely local snapshot of pool runs on this computer: detached local
 /// runs (`pool-runs`), local worker runs (`~/<staging_root>/_runs`), and
-/// locally pulled submit records (`pool-submits`). Never spawns SSH.
+/// locally pulled submit records (`pool-submits`). Also return recent dispatch
+/// targets for older workers that omit the submitting host. Never spawns SSH.
 pub(crate) fn read_local_jobs_snapshot(
     staging_root: &str,
     local_name: &str,
     limit: usize,
-) -> JobsReport {
+) -> (JobsReport, HashMap<String, String>) {
     let limit = limit.clamp(1, 100);
     let target = if local_name.trim().is_empty() {
         "local"
@@ -1551,7 +1553,9 @@ pub(crate) fn read_local_jobs_snapshot(
 
     // Include pulled remote submits so their rendered outputs stay visible even
     // when the remote worker is offline or before a remote SSH refresh runs.
+    let mut targets = HashMap::new();
     for sub in read_local_submit_records(limit) {
+        targets.insert(sub.run_id.clone(), sub.target.clone());
         if !sub.pulled {
             continue;
         }
@@ -1593,7 +1597,7 @@ pub(crate) fn read_local_jobs_snapshot(
     active.sort_by_key(|a| std::cmp::Reverse(a.started_ms.or(a.queued_ms)));
     recent.sort_by_key(|a| std::cmp::Reverse(a.started_ms.or(a.queued_ms)));
     recent.truncate(limit);
-    JobsReport { active, recent }
+    (JobsReport { active, recent }, targets)
 }
 
 /// Fetches log tail for a detached job by `run_id`.

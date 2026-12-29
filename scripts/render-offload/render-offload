@@ -1189,6 +1189,7 @@ def stage_on_room_pc(
 
         spec = {
             "job_name": job_id,
+            "submitted_by": socket.gethostname().split(".")[0],
             "run_id": run_id,
             "owner": os.environ.get("CL_JOB_OWNER") or os.environ.get("T3_THREAD_TITLE") or os.environ.get("USER") or "render-offload",
             "kind": infer_kind_from_argv(argv, kind),

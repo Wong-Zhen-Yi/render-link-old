@@ -223,6 +223,8 @@ impl GuardState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedJobInfo {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
     pub job: String,
     #[serde(default)]
     pub owner: String,
@@ -263,6 +265,8 @@ fn default_running_status() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitingJobInfo {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
     pub job: String,
     #[serde(default)]
     pub owner: String,
@@ -319,6 +323,9 @@ pub struct GuardSnapshot {
     pub os: String,
     #[serde(default)]
     pub cpu_count: usize,
+    /// System-wide utilization, absent during warm-up or on older guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u8>,
     pub updated_ms: u64,
     pub state: GuardState,
     pub holding_new_jobs: bool,
@@ -360,6 +367,8 @@ pub struct GuardSnapshot {
 struct ActiveJobMeta {
     #[serde(default)]
     run_id: Option<String>,
+    #[serde(default)]
+    submitted_by: Option<String>,
     job: String,
     #[serde(default)]
     owner: Option<String>,
@@ -890,6 +899,7 @@ fn read_active_jobs(
             }
         });
         jobs.push(ManagedJobInfo {
+            submitted_by: meta.submitted_by,
             run_id,
             job: meta.job,
             owner: meta.owner.unwrap_or_else(|| "unknown".to_owned()),
@@ -919,6 +929,8 @@ fn read_active_jobs(
 #[derive(Debug, Clone, Deserialize)]
 struct WorkerRunState {
     run_id: String,
+    #[serde(default)]
+    submitted_by: Option<String>,
     job: String,
     #[serde(default)]
     owner: Option<String>,
@@ -1015,6 +1027,7 @@ fn read_waiting_jobs(
             }
             seen_ids.insert(res.run_id.clone());
             out.push(WaitingJobInfo {
+                submitted_by: None,
                 run_id: res.run_id,
                 job: res.job,
                 owner: res.owner,
@@ -1074,6 +1087,7 @@ fn read_waiting_jobs(
                 }
             });
             out.push(WaitingJobInfo {
+                submitted_by: st.submitted_by,
                 run_id: st.run_id,
                 job: st.job,
                 owner: st.owner.unwrap_or_else(|| "render-offload".to_owned()),
@@ -1735,6 +1749,7 @@ impl GuardMonitor {
             cpu_count: std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1),
+            cpu_percent: None,
             updated_ms: now_ms(),
             state,
             holding_new_jobs,
@@ -1820,6 +1835,7 @@ impl GuardMonitor {
         snapshot.commit_total_mib = commit_total;
         snapshot.commit_free_mib = commit_free;
 
+        snapshot.cpu_percent = super::cpu::usage_percent();
         let summary = (
             snapshot.state,
             snapshot.holding_new_jobs,
@@ -1922,6 +1938,7 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
 /// sampling live on demand when the host isn't running.
 pub fn local_snapshot() -> GuardSnapshot {
     let mut snapshot = load_snapshot(false);
+    snapshot.cpu_percent = super::cpu::usage_percent().or(snapshot.cpu_percent);
     snapshot.pool_generation = super::participation::generation().ok();
     let enabled = snapshot.pool_generation.is_some();
     snapshot.pool_enabled = Some(enabled);
@@ -2325,6 +2342,7 @@ mod tests {
         managed_by_pool: bool,
     ) -> ManagedJobInfo {
         ManagedJobInfo {
+            submitted_by: None,
             run_id: run_id.to_owned(),
             job: job.to_owned(),
             owner: owner.to_owned(),
@@ -2353,6 +2371,7 @@ mod tests {
             sample_job("r2", "py-check-2", "thread-b", 50, 200, 2048, true),
         ];
         let waiting = vec![WaitingJobInfo {
+            submitted_by: None,
             run_id: "w1".into(),
             job: "py-check-3".into(),
             owner: "thread-c".into(),
@@ -2410,6 +2429,7 @@ mod tests {
         let running = vec![r1];
         let waiting = vec![
             WaitingJobInfo {
+                submitted_by: None,
                 run_id: "q1".into(),
                 job: "rebels-game-C".into(),
                 owner: "render-offload".into(),
@@ -2423,6 +2443,7 @@ mod tests {
                 queued_ms: 1,
             },
             WaitingJobInfo {
+                submitted_by: None,
                 run_id: "q2".into(),
                 job: "unreal".into(),
                 owner: "render-offload".into(),
@@ -2554,6 +2575,7 @@ mod tests {
     fn whole_gpu_ignores_only_queued_work_and_respects_admitted_imports() {
         let mut monitor = GuardMonitor::new(Some(16384));
         let mut import = WaitingJobInfo {
+            submitted_by: None,
             run_id: "import".into(),
             job: "import".into(),
             owner: "test".into(),

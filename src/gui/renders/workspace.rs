@@ -1,6 +1,6 @@
 //! Desktop shell. Use the same machine selection for the tree, graph and inspector.
 use super::*;
-use dashboard::{PAGES, guard_label};
+use dashboard::{PAGES, Workload, inactive};
 
 #[derive(Default)]
 pub(super) struct Workspace {
@@ -323,17 +323,24 @@ impl RendersView {
                     let (r, resp) = widgets::row(ui, 46.0, Sense::click());
                     let selected = self.selected_node.as_deref().unwrap_or(local) == name
                         && self.page == Page::Connections;
-                    let p = ui.painter_at(r);
-                    if selected || resp.hovered() {
+                    let mut p = ui.painter_at(r);
+                    let snap = self.guards.get(name);
+                    let dimmed = self.heard_fast.is_some() && inactive(snap);
+                    if selected || resp.hovered() || dimmed {
                         p.rect_filled(
                             r,
                             6,
-                            if selected {
+                            if dimmed && !resp.hovered() && !selected {
+                                theme::PANEL
+                            } else if selected {
                                 theme::SELECTED_FILL
                             } else {
                                 theme::HOVER
                             },
                         );
+                    }
+                    if dimmed {
+                        p.multiply_opacity(0.7);
                     }
                     let center = r.left_center() + vec2(18.0, -8.0);
                     widgets::paint_icon(
@@ -351,13 +358,14 @@ impl RendersView {
                         theme::TEXT,
                         r.width() - 58.0,
                     );
-                    let (label, color) = guard_label(self.guards.get(name));
+                    let jobs = self.jobs_on_node(active, name);
+                    let (label, color) = Workload::summary(snap, &jobs);
                     p.circle_filled(r.right_top() + vec2(-12.0, 15.0), 3.3, color);
-                    let task = active.iter().find(|j| self.on_node(&j.computer, name));
-                    let details = task.map_or_else(
-                        || format!("{} · {}", if name == local { "Local" } else { os }, label),
-                        |j| format!("{} · {}", j.status, j.label),
-                    );
+                    let details = if jobs.is_empty() {
+                        format!("{} · {label}", if name == local { "Local" } else { os })
+                    } else {
+                        label.clone()
+                    };
                     widgets::text(
                         &p,
                         center + vec2(16.0, 18.0),
@@ -385,22 +393,20 @@ impl RendersView {
     fn inspector(&self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
         let name = self.selected_node.as_deref().unwrap_or(local);
         let snap = self.guards.get(name);
-        let jobs: Vec<_> = active
-            .iter()
-            .filter(|j| self.on_node(&j.computer, name))
-            .collect();
-        let count = |status: &str| jobs.iter().filter(|j| j.status == status).count();
-        let running = count("running");
-        let paused = count("paused");
-        let waiting = jobs.len() - running - paused;
-        let (label, color) = match guard_label(snap) {
-            ("Ready", _) if running > 0 => ("Running jobs", theme::GREEN),
-            ("Ready", _) if paused > 0 => ("Paused", theme::AMBER),
-            ("Ready", _) if waiting > 0 => ("Waiting for resources", theme::AMBER),
-            state => state,
-        };
+        let jobs = self.jobs_on_node(active, name);
+        let work = Workload::new(&jobs);
+        let (label, color) = work.status(snap);
+        let Workload {
+            running,
+            waiting,
+            paused,
+        } = work;
         let frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(56, 66, 79))
+            .fill(if inactive(snap) {
+                theme::BG
+            } else {
+                Color32::from_rgb(56, 66, 79)
+            })
             .stroke(Stroke::new(1.0, Color32::from_rgb(69, 81, 94)))
             .corner_radius(12)
             .inner_margin(14);
@@ -424,6 +430,9 @@ impl RendersView {
                 };
                 if name == local { ui.weak("This computer"); }
                 metric(ui, "System", &s.os);
+                if let Some(usage) = s.cpu_percent.filter(|&v| v <= 100) {
+                    metric(ui, "CPU usage", &format!("{usage}%"));
+                }
                 if s.cpu_count > 0 { metric(ui, "CPU threads", &s.cpu_count.to_string()); }
                 if let Some(peer) = self.peers.iter().find(|p| p.device == name)
                     && let Some(time) = peer.response {

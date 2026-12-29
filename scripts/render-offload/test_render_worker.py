@@ -150,13 +150,16 @@ for _ in range(400):
     if Path('finish').exists(): break
     time.sleep(0.05)
 Path(r'{out}/frame.png').write_bytes(b'finished frame')
-""")
-        next_job = self.spec("next", "Path('unexpected').touch()")
+""", submitted_by="studio")
+        next_job = self.spec("next", "Path('unexpected').touch()", submitted_by="studio")
         self.submit_worker(current)
         try:
             self.wait_for(self.runs / "current.json", ["running"])
             self.submit_worker(next_job)
-            self.wait_for(self.runs / "next.json", ["queued"])
+            queued = self.wait_for(self.runs / "next.json", ["queued"])
+            self.assertEqual(queued["submitted_by"], "studio")
+            active = json.loads((self.w.ACTIVE_JOBS_DIR / "current.json").read_text(encoding="utf-8"))
+            self.assertEqual(active["submitted_by"], "studio")
             status = self.switch(False)
             if self.cl:
                 self.assertTrue(status["finishing"])

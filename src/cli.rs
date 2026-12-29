@@ -64,7 +64,7 @@ pub async fn devices(as_json: bool) -> Result<i32> {
 pub fn history(query: Option<&str>, limit: usize, as_json: bool) -> Result<i32> {
     let cfg = PoolConfig::load()?;
     let query = query.unwrap_or_default().to_lowercase();
-    let snapshot = jobs::read_local_jobs_snapshot(&cfg.remote_staging_root, "local", 100);
+    let (snapshot, _) = jobs::read_local_jobs_snapshot(&cfg.remote_staging_root, "local", 100);
     let records: Vec<_> = snapshot
         .recent
         .iter()

@@ -4,6 +4,7 @@
 //! across this computer and trusted Computer Link peers (e.g. Ubuntu + Room-PC)
 //! over LAN/Tailscale. Works on Linux, Windows, and macOS.
 
+mod cpu;
 pub mod dag;
 pub mod exec;
 pub mod guard;
@@ -2255,6 +2256,7 @@ mod tests {
         assert!(snap.cpu_count >= 1);
         snap.heavy_lock_held = false;
         snap.running = vec![guard::ManagedJobInfo {
+            submitted_by: None,
             run_id: "cpu-1".into(),
             job: "build".into(),
             owner: "test".into(),

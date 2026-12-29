@@ -1464,6 +1464,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     cmd_preview = (" ".join(resolved) if not use_shell else str(resolved))[:300]
 
     state = {
+        "submitted_by": spec.get("submitted_by"),
         "run_id": run_id,
         "job": job_label,
         "owner": owner,
@@ -1695,6 +1696,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 job_obj.assign(proc)
 
                 active_payload = {
+                    "submitted_by": spec.get("submitted_by"),
                     "run_id": run_id,
                     "job": job_label,
                     "owner": owner,
@@ -1937,6 +1939,7 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
             write_json_atomic(
                 state_file,
                 {
+                    "submitted_by": spec.get("submitted_by"),
                     "run_id": run_id,
                     "job": job_label,
                     "owner": owner,

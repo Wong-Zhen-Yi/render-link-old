@@ -152,6 +152,217 @@ impl RendersView {
         machine_color(&self.peers, target, local)
     }
 
+    pub(super) fn jobs_on_node<'a>(
+        &self,
+        active: &[&'a PoolJobItem],
+        name: &str,
+    ) -> Vec<&'a PoolJobItem> {
+        active
+            .iter()
+            .copied()
+            .filter(|job| self.on_node(&job.computer, name))
+            .collect()
+    }
+
+    // Node zero is this computer, followed by the peers in display order. Use
+    // only live guard records so a completed job in cached history cannot draw a link.
+    fn dispatches(&self, local: &str) -> std::collections::BTreeSet<(usize, usize)> {
+        let mut routes = std::collections::BTreeSet::new();
+        let names = || std::iter::once(local).chain(self.peers.iter().map(|p| p.device.as_str()));
+        for (to, name) in names().enumerate() {
+            let Some(snap) = self.guards.get(name) else {
+                continue;
+            };
+            let senders = snap
+                .running
+                .iter()
+                .filter_map(|j| j.submitted_by.as_deref())
+                .chain(
+                    snap.waiting
+                        .iter()
+                        .filter_map(|j| j.submitted_by.as_deref()),
+                );
+            for sender in senders.filter(|s| !s.is_empty()) {
+                let from = names().position(|node| {
+                    self.on_node(sender, node)
+                        || self
+                            .guards
+                            .get(node)
+                            .is_some_and(|s| sender.eq_ignore_ascii_case(&s.node))
+                });
+                if let Some(from) = from
+                    && from != to
+                {
+                    routes.insert((from, to));
+                }
+            }
+        }
+        routes
+    }
+
+    fn connection_map(&mut self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
+        const HEIGHT: f32 = 198.0;
+        const GAP: f32 = 16.0;
+        let rows = self.peers.len().max(1) as f32;
+        let height = rows * (HEIGHT + GAP) + GAP;
+        let (canvas, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let painter = ui.painter_at(canvas);
+        painter.rect(
+            canvas,
+            10,
+            theme::BG,
+            Stroke::new(1.0, theme::LINE),
+            StrokeKind::Inside,
+        );
+        let clip = painter.clip_rect();
+        let spacing = 18.0;
+        let mut y = canvas.top()
+            + 12.0
+            + ((clip.top() - canvas.top()) / spacing).floor().max(0.0) * spacing;
+        while y < clip.bottom().min(canvas.bottom() - 6.0) {
+            let mut x = canvas.left() + 12.0;
+            while x < canvas.right() - 6.0 {
+                painter.circle_filled(pos2(x, y), 0.85, theme::LINE);
+                x += spacing;
+            }
+            y += spacing;
+        }
+
+        // Reserve room for the link and its response time even with the inspector open.
+        let inner = canvas.shrink(GAP);
+        let link_width = (inner.width() * 0.18).clamp(88.0, 160.0);
+        let width = ((inner.width() - link_width) / 2.0).clamp(1.0, 338.0);
+        let size = vec2(width, HEIGHT);
+        let origin = if self.peers.is_empty() {
+            Rect::from_center_size(inner.center(), vec2(inner.width().min(338.0), HEIGHT))
+        } else {
+            Rect::from_center_size(inner.left_center() + vec2(width / 2.0, 0.0), size)
+        };
+        let mut nodes = vec![(local, origin, std::env::consts::OS)];
+        for (index, peer) in self.peers.iter().enumerate() {
+            let top = inner.top() + index as f32 * (HEIGHT + GAP);
+            let rect = Rect::from_min_size(pos2(inner.right() - width, top), size);
+            nodes.push((&peer.device, rect, &peer.os));
+        }
+        let routes = self.dispatches(local);
+        for &(from, to) in &routes {
+            let both = routes.contains(&(to, from));
+            if both && from > to {
+                continue;
+            }
+            let first = from.min(to);
+            let second = from.max(to);
+            let peer = &self.peers[second - 1];
+            let local_link = first == 0;
+            let start = if local_link {
+                origin.right_center()
+            } else {
+                nodes[first].1.left_center()
+            };
+            let end = nodes[second].1.left_center();
+            paint_link(
+                ui,
+                &painter,
+                [start, end],
+                local_link.then_some(peer),
+                self.computer_color(&peer.device, local),
+                [both || to == first, both || to == second],
+                self.preferences.animate,
+            );
+        }
+        for (name, rect, os) in nodes {
+            if !clip.intersects(rect.expand(6.0)) {
+                continue;
+            }
+            let response = ui
+                .interact(rect, ui.scope_id().with(("node", name)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if response.clicked() {
+                self.selected_node = Some(name.into());
+            }
+            let selected = self.selected_node.as_deref() == Some(name);
+            let snap = self.guards.get(name);
+            let dimmed = inactive(snap);
+            let color = if dimmed {
+                theme::FAINT
+            } else {
+                self.computer_color(name, local)
+            };
+            let jobs = self.jobs_on_node(active, name);
+            let (summary, status_color) = Workload::summary(snap, &jobs);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::RadioButton,
+                    ui.is_enabled(),
+                    selected,
+                    format!("{name}, {summary}"),
+                )
+            });
+            let fill = if dimmed {
+                theme::PANEL
+            } else if response.hovered() {
+                theme::HOVER
+            } else if selected {
+                theme::RAIL.lerp_to_gamma(color, 0.06)
+            } else {
+                theme::RAIL
+            };
+            let stroke = if selected || response.has_focus() {
+                Stroke::new(1.5, color)
+            } else if response.hovered() {
+                Stroke::new(1.0, theme::CONTROL_BORDER)
+            } else {
+                Stroke::new(1.0, theme::LINE_STRONG)
+            };
+            painter.rect(rect, 10, fill, stroke, StrokeKind::Inside);
+            let mut painter = painter.clone();
+            if dimmed {
+                painter.multiply_opacity(0.72);
+            }
+            let body = rect.shrink(15.0);
+            let os = snap.map_or(os, |s| s.os.as_str());
+            paint_machine_header(&painter, body, name, os, name == local, color);
+            let status = body.left_top() + vec2(5.0, 58.0);
+            painter.circle_filled(status, 7.0, status_color.gamma_multiply(0.15));
+            painter.circle_filled(status, 3.5, status_color);
+            widgets::text(
+                &painter,
+                status + vec2(12.0, 0.0),
+                Align2::LEFT_CENTER,
+                &summary,
+                theme::semibold(12.0),
+                status_color,
+                body.width() - 17.0,
+            );
+            if let Some(s) = snap {
+                paint_resources(&painter, body, s, color);
+            } else {
+                widgets::text(
+                    &painter,
+                    body.left_top() + vec2(0.0, 82.0),
+                    Align2::LEFT_TOP,
+                    "Check the remote load guard.",
+                    theme::regular(12.0),
+                    theme::MUTED,
+                    body.width(),
+                );
+            }
+            response.on_hover_ui(|ui| {
+                ui.strong(name);
+                ui.colored_label(status_color, &summary);
+                if jobs.len() > 1 || guard_issue(snap).is_some() {
+                    for job in jobs.iter().take(6) {
+                        ui.label(format!("{} · {}", job.status, job.label));
+                    }
+                    if jobs.len() > 6 {
+                        ui.weak(format!("{} more jobs", jobs.len() - 6));
+                    }
+                }
+            });
+        }
+    }
+
     pub(super) fn connections(&mut self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
         if self.heard_fast.is_none() {
             empty_note(ui, "Checking pool computers…");
@@ -167,9 +378,7 @@ impl RendersView {
         let count = self.peers.len();
         ui.horizontal_wrapped(|ui| {
             ui.heading("Compute pool");
-            let running = active.iter().filter(|j| j.status == "running").count();
-            let waiting = active.iter().filter(|j| matches!(j.status.as_str(),"queued"|"waiting")).count();
-            let paused = active.len()-running-waiting;
+            let Workload { running, waiting, paused } = Workload::new(active);
             ui.weak(format!(
                 "{} of {} reporting    ·    {running} running    ·    {waiting} queued    ·    {paused} paused",
                 self.guards.len(),
@@ -182,217 +391,7 @@ impl RendersView {
             ui.colored_label(theme::GREEN, join.message());
         }
         ui.add_space(4.0);
-        let height = (count.max(1) as f32 * 134.0 + 20.0).max(205.0);
-        let (canvas, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 8, theme::BG);
-        let clip = painter.clip_rect();
-        let spacing = 19.0;
-        let mut y = canvas.top()
-            + 10.0
-            + ((clip.top() - canvas.top()) / spacing).floor().max(0.0) * spacing;
-        while y < clip.bottom() {
-            let mut x = canvas.left() + 10.0;
-            while x < canvas.right() {
-                painter.circle_filled(pos2(x, y), 0.85, theme::LINE);
-                x += spacing;
-            }
-            y += spacing;
-        }
-        let w = (canvas.width() * 0.36).clamp(174.0, 310.0);
-        let size = vec2(w, 114.0);
-        let origin = Rect::from_center_size(
-            pos2(
-                if count == 0 {
-                    canvas.center().x
-                } else {
-                    canvas.left() + w / 2.0 + 18.0
-                },
-                canvas.center().y,
-            ),
-            size,
-        );
-        let mut nodes = vec![(local, origin, "")];
-        for (index, peer) in self.peers.iter().enumerate() {
-            let end = pos2(
-                canvas.right() - w - 18.0,
-                canvas.top() + height * (index as f32 + 0.5) / count as f32,
-            );
-            let start = origin.right_center();
-            let color = self.computer_color(&peer.device, local);
-            let connected = peer.response.is_some();
-            let bend = vec2((end.x - start.x) * 0.52, 0.0);
-            let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-                [start, start + bend, end - bend, end],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(
-                    1.6,
-                    if connected {
-                        color.gamma_multiply(0.74)
-                    } else {
-                        theme::LINE_STRONG
-                    },
-                ),
-            );
-            if connected
-                && self.preferences.animate
-                && self
-                    .guards
-                    .get(&peer.device)
-                    .is_some_and(|g| !g.running.is_empty())
-                && ui.ctx().input(|i| i.focused)
-            {
-                let point = curve.sample(
-                    ui.ctx()
-                        .input(|i| (i.time / 3.0 + index as f64 * 0.37).fract() as f32),
-                );
-                painter.circle_filled(point, 7.0, color.gamma_multiply(0.20));
-                painter.circle_filled(point, 3.5, color);
-                ui.ctx().request_repaint_after(Duration::from_millis(60));
-            }
-            painter.add(curve);
-            let label = peer.response.map_or_else(
-                || "No reply".to_owned(),
-                |time| format!("{} ms", time.as_millis()),
-            );
-            let tag = Rect::from_center_size(
-                pos2((start.x + end.x) / 2.0, end.y - 18.0),
-                vec2(76.0, 21.0),
-            );
-            painter.rect_filled(tag, 5, theme::RAISED);
-            painter.text(
-                tag.center(),
-                Align2::CENTER_CENTER,
-                label,
-                theme::mono(11.0),
-                theme::MUTED,
-            );
-            ui.interact(tag, ui.scope_id().with(("guard", index)), Sense::hover())
-                .on_hover_text("Time to fetch the last guard snapshot, including address lookup");
-            nodes.push((
-                &peer.device,
-                Rect::from_min_size(end - vec2(0.0, size.y / 2.0), size),
-                &peer.os,
-            ));
-        }
-        for (name, rect, os) in nodes {
-            let snap = self.guards.get(name);
-            let color = self.computer_color(name, local);
-            let response = ui
-                .interact(rect, ui.scope_id().with(("node", name)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if response.clicked() {
-                self.selected_node = Some(name.into());
-            }
-            let selected = self.selected_node.as_deref() == Some(name);
-            let fill = if selected {
-                theme::PANEL.lerp_to_gamma(color, 0.09)
-            } else if response.hovered() {
-                theme::HOVER
-            } else {
-                theme::PANEL
-            };
-            painter.rect(
-                rect,
-                9,
-                fill,
-                Stroke::new(
-                    1.3,
-                    if selected || response.has_focus() {
-                        color
-                    } else {
-                        theme::LINE_STRONG
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            let start = rect.min + vec2(14.0, 12.0);
-            let os = snap.map_or(os, |s| &s.os);
-            let icon = if name.contains("book") || name.contains("laptop") {
-                Icon::Laptop
-            } else {
-                Icon::Monitor
-            };
-            widgets::paint_icon(
-                &painter,
-                Rect::from_min_size(start, vec2(32.0, 32.0)),
-                icon,
-                color,
-            );
-            widgets::text(
-                &painter,
-                start + vec2(42.0, 0.0),
-                Align2::LEFT_TOP,
-                name,
-                theme::semibold(14.0),
-                theme::TEXT,
-                w - 88.0,
-            );
-            let subtitle = if name == local {
-                format!("{os} · This computer")
-            } else {
-                os.to_owned()
-            };
-            widgets::text(
-                &painter,
-                start + vec2(42.0, 20.0),
-                Align2::LEFT_TOP,
-                subtitle,
-                theme::regular(11.5),
-                theme::MUTED,
-                w - 74.0,
-            );
-            let (label, dot) = guard_label(snap);
-            let task = active.iter().find(|j| self.on_node(&j.computer, name));
-            let summary = match (snap, task) {
-                (Some(_), Some(j)) => format!(
-                    "{} · {}",
-                    if label == "Ready" || label == "Running jobs" {
-                        &j.status
-                    } else {
-                        label
-                    },
-                    j.label
-                ),
-                _ => label.to_owned(),
-            };
-            painter.circle_filled(rect.right_top() + vec2(-16.0, 19.0), 4.0, dot);
-            widgets::text(
-                &painter,
-                start + vec2(0.0, 45.0),
-                Align2::LEFT_TOP,
-                &summary,
-                theme::regular(12.0),
-                dot,
-                w - 28.0,
-            );
-            if let Some(s) = snap {
-                let info = match (s.ram_total_mib, s.ram_free_mib) {
-                    (Some(total), Some(free)) if total > 0 => {
-                        let used = total.saturating_sub(free);
-                        let mut bar =
-                            Rect::from_min_size(start + vec2(0.0, 86.0), vec2(w - 28.0, 4.0));
-                        painter.rect_filled(bar, 2, theme::LINE_STRONG);
-                        bar.set_width(bar.width() * used as f32 / total as f32);
-                        painter.rect_filled(bar, 2, color);
-                        format!("RAM   {} / {} used", format_mib(used), format_mib(total))
-                    }
-                    _ => "RAM unavailable".to_owned(),
-                };
-                widgets::text(
-                    &painter,
-                    start + vec2(0.0, 65.0),
-                    Align2::LEFT_TOP,
-                    info,
-                    theme::regular(11.5),
-                    theme::MUTED,
-                    w - 28.0,
-                );
-            }
-            response.on_hover_text(format!("{name} · {summary}"));
-        }
+        self.connection_map(ui, local, active);
         ui.add_space(8.0);
         if self.workspace.inspector {
             return;
@@ -430,33 +429,287 @@ impl RendersView {
     }
 }
 
-pub(super) fn guard_label(snap: Option<&GuardSnapshot>) -> (&'static str, Color32) {
-    let Some(s) = snap else {
-        return ("Guard unavailable", theme::FAINT);
+pub(super) struct Workload {
+    pub running: usize,
+    pub waiting: usize,
+    pub paused: usize,
+}
+
+impl Workload {
+    pub(super) fn new(active: &[&PoolJobItem]) -> Self {
+        let running = active.iter().filter(|j| j.status == "running").count();
+        let paused = active.iter().filter(|j| j.status == "paused").count();
+        Self {
+            running,
+            paused,
+            waiting: active.len() - running - paused,
+        }
+    }
+
+    pub(super) fn status(&self, snap: Option<&GuardSnapshot>) -> (&'static str, Color32) {
+        guard_issue(snap).unwrap_or_else(|| self.activity())
+    }
+
+    fn activity(&self) -> (&'static str, Color32) {
+        if self.running > 0 {
+            ("Running jobs", theme::GREEN)
+        } else if self.paused > 0 {
+            ("Paused", theme::AMBER)
+        } else if self.waiting > 0 {
+            ("Waiting for resources", theme::AMBER)
+        } else {
+            ("Ready", theme::GREEN)
+        }
+    }
+
+    pub(super) fn summary(
+        snap: Option<&GuardSnapshot>,
+        jobs: &[&PoolJobItem],
+    ) -> (String, Color32) {
+        if let Some((label, color)) = guard_issue(snap) {
+            return (label.to_owned(), color);
+        }
+        let work = Self::new(jobs);
+        let (label, color) = work.activity();
+        if jobs.is_empty() {
+            return (label.to_owned(), color);
+        }
+        if let [job] = jobs {
+            let state = match job.status.as_str() {
+                "running" => "Running",
+                "paused" => "Paused",
+                _ => "Queued",
+            };
+            return (format!("{state} · {}", job.label), color);
+        }
+        let summary = [
+            (work.running, "running"),
+            (work.waiting, "queued"),
+            (work.paused, "paused"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, state)| format!("{count} {state}"))
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+        (summary, color)
+    }
+}
+
+fn paint_machine_header(
+    p: &egui::Painter,
+    body: Rect,
+    name: &str,
+    os: &str,
+    local: bool,
+    color: Color32,
+) {
+    let os = match os {
+        "linux" => "Linux",
+        "windows" => "Windows",
+        "macos" => "macOS",
+        other => other,
     };
-    if s.pool_enabled == Some(false) {
-        return (
-            if s.running.is_empty() {
-                "Pool off"
-            } else {
-                "Finishing jobs · Pool off"
-            },
+    let subtitle = if local {
+        format!("{os}  ·  This computer")
+    } else {
+        os.to_owned()
+    };
+    let icon = if name.contains("book") || name.contains("laptop") {
+        Icon::Laptop
+    } else {
+        Icon::Monitor
+    };
+    let tile = Rect::from_min_size(body.min, vec2(38.0, 38.0));
+    p.rect_filled(tile, 9, color.gamma_multiply(0.13));
+    widgets::paint_icon(p, tile.shrink(5.0), icon, color);
+    let title = tile.right_top() + vec2(11.0, 0.0);
+    let width = body.right() - title.x;
+    widgets::text(
+        p,
+        title,
+        Align2::LEFT_TOP,
+        name,
+        theme::semibold(14.0),
+        theme::TEXT,
+        width,
+    );
+    widgets::text(
+        p,
+        title + vec2(0.0, 21.0),
+        Align2::LEFT_TOP,
+        subtitle,
+        theme::regular(11.5),
+        theme::MUTED,
+        width,
+    );
+}
+
+pub(super) fn inactive(snap: Option<&GuardSnapshot>) -> bool {
+    snap.is_none_or(|s| s.pool_enabled == Some(false))
+}
+
+fn paint_resources(p: &egui::Painter, body: Rect, snap: &GuardSnapshot, color: Color32) {
+    let memory = |total: Option<u64>, free: Option<u64>| {
+        let total = total.filter(|&mib| mib > 0)?;
+        let used = total.saturating_sub(free?);
+        Some((
+            format!("{} / {}", format_mib(used), format_mib(total)),
+            used as f32 / total as f32,
+        ))
+    };
+    let cpu = snap
+        .cpu_percent
+        .filter(|&v| v <= 100)
+        .map(|v| (format!("{v}%"), v as f32 / 100.0));
+    let rows = [
+        (Icon::Cpu, "CPU", cpu),
+        (
+            Icon::Ram,
+            "RAM",
+            memory(snap.ram_total_mib, snap.ram_free_mib),
+        ),
+        (
+            Icon::Gpu,
+            "VRAM",
+            memory(snap.vram_total_mib, snap.vram_free_mib),
+        ),
+    ];
+    for (index, (icon, label, usage)) in rows.into_iter().enumerate() {
+        let top = body.top() + 77.0 + index as f32 * 34.0;
+        let tile = Rect::from_min_size(pos2(body.left(), top), vec2(23.0, 23.0));
+        widgets::paint_icon(
+            p,
+            tile,
+            icon,
+            if usage.is_some() { color } else { theme::FAINT },
+        );
+        let start = tile.right_top() + vec2(9.0, 0.0);
+        p.text(
+            start,
+            Align2::LEFT_TOP,
+            label,
+            theme::regular(11.5),
             theme::MUTED,
         );
+        let width = body.right() - start.x;
+        let (text, ink) = if let Some((value, fraction)) = usage {
+            let mut bar = Rect::from_min_size(start + vec2(0.0, 20.0), vec2(width, 4.0));
+            p.rect_filled(bar, 2, theme::LINE_STRONG);
+            if fraction > 0.0 {
+                bar.set_width(width * fraction);
+                p.rect_filled(bar, 2, color);
+            }
+            (value, theme::TEXT)
+        } else {
+            ("Unavailable".to_owned(), theme::FAINT)
+        };
+        widgets::text(
+            p,
+            pos2(body.right(), top),
+            Align2::RIGHT_TOP,
+            text,
+            theme::semibold(11.5),
+            ink,
+            width - 37.0,
+        );
+    }
+}
+
+fn paint_link(
+    ui: &Ui,
+    p: &egui::Painter,
+    [start, end]: [egui::Pos2; 2],
+    local_peer: Option<&Peer>,
+    color: Color32,
+    [to_start, to_end]: [bool; 2],
+    animate: bool,
+) {
+    // Peer-to-peer work curves through the space to the left of both cards.
+    let bend = if local_peer.is_some() {
+        (end.x - start.x) * 0.56
+    } else {
+        68.0
+    };
+    let start_sign = if local_peer.is_some() { 1.0 } else { -1.0 };
+    let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+        [
+            start,
+            start + vec2(start_sign * bend, 0.0),
+            end - vec2(bend, 0.0),
+            end,
+        ],
+        false,
+        Color32::TRANSPARENT,
+        Stroke::new(1.8, color.gamma_multiply(0.8)),
+    );
+    let moving = animate
+        && ui.ctx().input(|i| i.focused)
+        && p.clip_rect().intersects(Rect::from_two_pos(start, end));
+    let phase = ui.ctx().input(|i| (i.time / 2.4).fract() as f32);
+    for (forward, show) in [(true, to_end), (false, to_start)] {
+        if !show {
+            continue;
+        }
+        let tip = if forward { end } else { start };
+        let sign = if forward { 1.0 } else { -start_sign };
+        let base = tip - vec2(11.0 * sign, 0.0);
+        p.add(egui::Shape::convex_polygon(
+            vec![tip, base - vec2(0.0, 5.5), base + vec2(0.0, 5.5)],
+            color,
+            Stroke::NONE,
+        ));
+        if moving {
+            let point = curve.sample(if forward { phase } else { 1.0 - phase });
+            p.circle_filled(point, 8.0, color.gamma_multiply(0.18));
+            p.circle_filled(point, 3.5, color);
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+    }
+    p.add(curve);
+    let Some(peer) = local_peer else { return };
+    let Some(time) = peer.response else { return };
+    let label = format!("{} ms", time.as_millis());
+    let center = if start.y == end.y {
+        start.lerp(end, 0.5) - vec2(0.0, 17.0)
+    } else {
+        end - vec2(43.0, (start.y - end.y).signum() * 18.0)
+    };
+    let tag = p.text(
+        center,
+        Align2::CENTER_CENTER,
+        label,
+        theme::mono(12.0),
+        theme::MUTED,
+    );
+    ui.interact(
+        tag.expand(4.0),
+        ui.scope_id().with(("guard", &peer.device)),
+        Sense::hover(),
+    )
+    .on_hover_text("Time to fetch the last guard snapshot, including address lookup");
+}
+
+// Guard faults and participation changes take precedence over job activity.
+fn guard_issue(snap: Option<&GuardSnapshot>) -> Option<(&'static str, Color32)> {
+    let Some(s) = snap else {
+        return Some(("Guard unavailable", theme::FAINT));
+    };
+    if s.pool_enabled == Some(false) {
+        let label = if s.running.is_empty() {
+            "Pool off"
+        } else {
+            "Finishing jobs · Pool off"
+        };
+        return Some((label, theme::MUTED));
     }
     if s.holding_new_jobs || matches!(s.state, GuardState::Holding | GuardState::Acting) {
-        return ("Memory hold", theme::RED);
+        return Some(("Memory hold", theme::RED));
     }
     if s.state == GuardState::Warning {
-        return ("Memory warning", theme::AMBER);
+        return Some(("Memory warning", theme::AMBER));
     }
-    if !s.running.is_empty() {
-        return ("Running jobs", theme::GREEN);
-    }
-    if !s.waiting.is_empty() {
-        return ("Waiting for resources", theme::AMBER);
-    }
-    ("Ready", theme::GREEN)
+    None
 }
 
 pub(super) fn machine_color(peers: &[Peer], target: &str, local: &str) -> Color32 {
@@ -473,4 +726,66 @@ pub(super) fn machine_color(peers: &[Peer], target: &str, local: &str) -> Color3
         .iter()
         .position(|p| p.device.eq_ignore_ascii_case(target) || p.alias.eq_ignore_ascii_case(target))
         .map_or(theme::MUTED, |i| colors[i % colors.len()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_live_cross_machine_jobs_draw_arrows() {
+        let mut view = RendersView::default();
+        for name in ["local-pc", "worker", "laptop"] {
+            view.guards
+                .insert(name.into(), super::super::tests::sample_guard(name));
+            if name != "local-pc" {
+                view.peers.push(Peer {
+                    device: name.into(),
+                    alias: format!("alias-{name}"),
+                    os: "linux".into(),
+                    response: None,
+                });
+            }
+        }
+        assert!(view.dispatches("local-pc").is_empty());
+        let worker = view.guards.get_mut("worker").unwrap();
+        worker.running[0].submitted_by = Some("LOCAL-PC".into());
+        worker.waiting[0].submitted_by = Some("local-pc".into());
+        assert_eq!(view.dispatches("local-pc"), [(0, 1)].into());
+        view.guards.get_mut("local-pc").unwrap().waiting[0].submitted_by =
+            Some("alias-worker".into());
+        view.guards.get_mut("laptop").unwrap().running[0].submitted_by = Some("worker".into());
+        assert_eq!(view.dispatches("local-pc"), [(0, 1), (1, 0), (1, 2)].into());
+        for snap in view.guards.values_mut() {
+            snap.running.clear();
+            snap.waiting.clear();
+        }
+        assert!(view.dispatches("local-pc").is_empty());
+    }
+
+    #[test]
+    fn node_summary_counts_jobs_and_prioritizes_guard_warnings() {
+        let mut snap = super::super::tests::sample_guard("worker");
+        let guards = HashMap::from([("worker".to_owned(), snap.clone())]);
+        let empty = JobsReport {
+            active: vec![],
+            recent: vec![],
+        };
+        let jobs = merge_pool_jobs(&guards, &empty, &empty, "local");
+        let active = jobs.iter().collect::<Vec<_>>();
+        assert_eq!(
+            Workload::summary(Some(&snap), &active).0,
+            "1 running  ·  1 queued"
+        );
+        assert_eq!(
+            Workload::summary(Some(&snap), &active[..1]).0,
+            "Running · hero-render"
+        );
+        snap.holding_new_jobs = true;
+        assert_eq!(
+            Workload::summary(Some(&snap), &active),
+            ("Memory hold".into(), theme::RED)
+        );
+        assert_eq!(Workload::summary(None, &active).0, "Guard unavailable");
+    }
 }

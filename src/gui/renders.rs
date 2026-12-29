@@ -545,7 +545,7 @@ impl Gui {
                     })
                     .unwrap_or(0);
                 let guard_snap = guard::local_snapshot();
-                let local_jobs =
+                let (local_jobs, targets) =
                     jobs::read_local_jobs_snapshot(&staging_root, &local_name, JOB_LIMIT);
                 let objects = collect_rendered_objects(
                     &local_jobs,
@@ -555,6 +555,7 @@ impl Gui {
                 );
                 (
                     guard_snap,
+                    targets,
                     local_jobs,
                     objects,
                     staging_root,
@@ -566,6 +567,7 @@ impl Gui {
 
             let (
                 local_guard,
+                targets,
                 local_jobs,
                 objects,
                 staging_root,
@@ -575,6 +577,7 @@ impl Gui {
             ) = local_handle.await.unwrap_or_else(|_| {
                 (
                     guard::local_snapshot(),
+                    HashMap::new(),
                     JobsReport {
                         active: Vec::new(),
                         recent: Vec::new(),
@@ -608,10 +611,30 @@ impl Gui {
             } else {
                 me
             };
-            guards.insert(key, local_guard);
+            guards.insert(key.clone(), local_guard);
             let mut peers = Vec::new();
             for (peer, snap) in asks.join_all().await {
-                if let Some(snap) = snap {
+                if let Some(mut snap) = snap {
+                    // A matching local submission identifies the sender on older workers.
+                    for (id, sender) in snap
+                        .running
+                        .iter_mut()
+                        .map(|j| (&j.run_id, &mut j.submitted_by))
+                        .chain(
+                            snap.waiting
+                                .iter_mut()
+                                .map(|j| (&j.run_id, &mut j.submitted_by)),
+                        )
+                    {
+                        if sender.is_none()
+                            && targets.get(id).is_some_and(|target| {
+                                target.eq_ignore_ascii_case(&peer.alias)
+                                    || target.eq_ignore_ascii_case(&peer.device)
+                            })
+                        {
+                            *sender = Some(key.clone());
+                        }
+                    }
                     guards.insert(peer.device.clone(), snap);
                 }
                 peers.push(peer);
@@ -2568,6 +2591,7 @@ mod tests {
             node: node.into(),
             os: "windows".into(),
             cpu_count: 16,
+            cpu_percent: Some(42),
             updated_ms: 10_000,
             state: GuardState::Ok,
             holding_new_jobs: false,
@@ -2587,6 +2611,7 @@ mod tests {
             memory_pressure_full_avg10: None,
             heavy_lock_held: true,
             running: vec![ManagedJobInfo {
+                submitted_by: None,
                 run_id: "hero-1".into(),
                 job: "hero-render".into(),
                 owner: "alice".into(),
@@ -2605,6 +2630,7 @@ mod tests {
                 started_ms: Some(9_000),
             }],
             waiting: vec![WaitingJobInfo {
+                submitted_by: None,
                 run_id: "hero-2".into(),
                 job: "turntable".into(),
                 owner: "bob".into(),

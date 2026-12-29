@@ -1733,6 +1733,7 @@ async fn run_remote_task(
         staged_excludes.extend(opts.excludes.iter().cloned());
         let spec = json!({
             "job_name": job_id,
+            "submitted_by": crate::util::local_hostname(),
             "run_id": run_id,
             "owner": res.owner,
             "priority": res.priority,

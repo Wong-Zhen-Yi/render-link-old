@@ -17,6 +17,9 @@ pub enum Icon {
     Frames,
     Timeline,
     Monitor,
+    Cpu,
+    Ram,
+    Gpu,
     Terminal,
     Laptop,
     Search,
@@ -87,6 +90,30 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Terminal => {
             path(&[(4.0, 6.0), (10.0, 12.0), (4.0, 18.0)]);
             path(&[(13.0, 18.0), (21.0, 18.0)]);
+        }
+        Icon::Cpu => {
+            boxed(5.0, 5.0, 14.0, 14.0);
+            boxed(9.0, 9.0, 6.0, 6.0);
+            for pin in [8.0, 12.0, 16.0] {
+                path(&[(pin, 2.0), (pin, 5.0)]);
+                path(&[(pin, 19.0), (pin, 22.0)]);
+                path(&[(2.0, pin), (5.0, pin)]);
+                path(&[(19.0, pin), (22.0, pin)]);
+            }
+        }
+        Icon::Ram => {
+            boxed(1.5, 6.0, 21.0, 10.0);
+            for x in [6.0, 10.0, 14.0, 18.0] {
+                path(&[(x, 9.0), (x, 13.0)]);
+                path(&[(x, 16.0), (x, 19.0)]);
+            }
+        }
+        Icon::Gpu => {
+            boxed(4.0, 5.0, 18.0, 13.0);
+            path(&[(1.0, 3.0), (4.0, 3.0), (4.0, 20.0)]);
+            ring(11.0, 11.5, 3.5);
+            path(&[(17.5, 9.0), (17.5, 14.0)]);
+            path(&[(8.0, 20.5), (16.0, 20.5)]);
         }
         Icon::Monitor => {
             boxed(3.0, 4.0, 18.0, 12.0);
