@@ -53,6 +53,7 @@ fn help_lists_primary_subcommands() {
 
 #[test]
 fn run_json_keeps_stdout_valid_json() {
+    let home = tempfile::tempdir().unwrap();
     let (prog, args): (&str, &[&str]) = if cfg!(windows) {
         ("cmd", &["/C", "echo child-stdout-line"])
     } else {
@@ -62,9 +63,24 @@ fn run_json_keeps_stdout_valid_json() {
         )
     };
     let output = Command::new(env!("CARGO_BIN_EXE_rl"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("CL_GUARD_FAKE_FREE_MIB", "16384")
         .args([
-            "run", "--target", "local", "--lock", "none", "--owner", "cli-test", "--job",
-            "cli-json", "--json", "--", prog,
+            "run",
+            "--target",
+            "local",
+            "--lock",
+            "none",
+            "--owner",
+            "cli-test",
+            "--job",
+            "cli-json",
+            "--local-min-free-mib",
+            "0",
+            "--json",
+            "--",
+            prog,
         ])
         .args(args)
         .output()
@@ -92,8 +108,8 @@ fn run_json_keeps_stdout_valid_json() {
 
 #[test]
 fn pipeline_json_keeps_stdout_valid_json() {
-    let dir = tempfile::tempdir().unwrap();
-    let pipe = dir.path().join("pipe.json");
+    let home = tempfile::tempdir().unwrap();
+    let pipe = home.path().join("pipe.json");
     let cmd = if cfg!(windows) {
         serde_json::json!(["cmd", "/C", "echo pipe-child-out"])
     } else {
@@ -106,12 +122,16 @@ fn pipeline_json_keeps_stdout_valid_json() {
                 "id": "s1",
                 "target": "local",
                 "lock": "none",
+                "local_min_free_mib": 0,
                 "cmd": cmd
             }
         ]
     });
     std::fs::write(&pipe, serde_json::to_vec(&spec).unwrap()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rl"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("CL_GUARD_FAKE_FREE_MIB", "16384")
         .args(["pipeline", "--json"])
         .arg(&pipe)
         .output()
