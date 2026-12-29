@@ -11,6 +11,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -198,6 +199,41 @@ Path(r'{out}/frame.png').write_bytes(b'finished frame')
         self.switch(True)
         self.assertTrue(self.pool("status", "--json")["local"]["pool_enabled"])
 
+    @unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "needs the native binary")
+    def test_oversized_waiter_cannot_stall_smaller_jobs_or_hold_the_lane_after_cancel(self):
+        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
+        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        args = ["--target", "local", "--lock", "cpu", "--memory-limit-mib", "0", "--json"]
+        command = ["--", self.w.sys.executable, "-c", "pass"]
+        native = self.home / ".cache/render-link/pool-runs"
+        head = self.pool("submit", *args, "--job", "large", "--wait", "30", "--priority", "90",
+                         "--reserve-ram-mib", "32768", *command)["run_id"]
+        try:
+            self.wait_for(native / (head + ".json"), ["waiting"])
+            next_job = self.pool("run", *args, "--kind", "audio", "--wait", "8", *command)
+            self.assertEqual(next_job["exit_code"], 0)
+            self.assertEqual(json.loads((native / (head + ".json")).read_text())["status"], "waiting")
+        finally:
+            self.pool("cancel", head, "--json")
+        self.wait_for(native / (head + ".json"), ["canceled"])
+        self.assertFalse((self.w.ALTERRA_DIR / "waiting-jobs" / (head + ".json")).exists())
+        self.assertEqual(self.pool("run", *args, "--wait", "3", *command)["exit_code"], 0)
+
+    @unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "needs the native binary")
+    def test_next_job_runs_after_timeout_or_failure(self):
+        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
+        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        args = ["--target", "local", "--lock", "cpu", "--memory-limit-mib", "0", "--json"]
+        command = ["--", self.w.sys.executable, "-c"]
+        native = self.home / ".cache/render-link/pool-runs"
+        first = self.pool("submit", *args, "--timeout", "1", *command, "import time; time.sleep(15)")
+        self.wait_for(native / (first["run_id"] + ".json"), ["running"])
+        queued = self.pool("submit", *args, "--wait", "9", *command, "raise SystemExit(3)")
+        self.wait_for(native / (first["run_id"] + ".json"), ["timed_out"])
+        failed = self.wait_for(native / (queued["run_id"] + ".json"), ["failed"])
+        self.assertEqual(failed["exit_code"], 3)
+        self.assertEqual(self.pool("run", *args, "--wait", "3", *command, "pass")["exit_code"], 0)
+
     def test_native_submit_wait_collects_while_off_and_rejects_new_work(self):
         if not self.cl:
             self.skipTest("cargo test supplies the native binary")
@@ -245,9 +281,9 @@ class NativeAdmissionTest(WorkerTestCase):
         os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
         self.cl = os.environ["CL_TEST_POOL_BINARY"]
 
-    def command(self, *opts, body="pass"):
+    def command(self, *opts, body="pass", wait=0):
         return [self.cl, "pool", "run", "--target", "local", "--kind", "test",
-                "--local-min-free-mib", "0", "--memory-limit-mib", "0", "--wait", "0",
+                "--local-min-free-mib", "0", "--memory-limit-mib", "0", "--wait", str(wait),
                 *opts, "--", self.w.sys.executable, "-c", body]
 
     def attempt(self, *opts, allowed=True):
@@ -255,6 +291,28 @@ class NativeAdmissionTest(WorkerTestCase):
         self.assertEqual(result.returncode == 0, allowed, result.stderr or result.stdout)
         if not allowed:
             self.assertRegex(result.stderr, "timed out|load guard refused")
+
+    def test_live_but_stalled_predecessor_cannot_block_an_idle_lane_forever(self):
+        os.environ["ASSET_GALLERY_LOCK"] = str(self.w.LOCK_PATH)
+        record = {"run_id": "stalled", "job": "stalled", "kind": "rig", "pid": os.getpid(),
+                  "owner": "test", "priority": 90, "reason": "queued for worker lane",
+                  "lane": "heavy", "queued_ms": 1, "reserved_ram_mib": 1024,
+                  "reserved_vram_mib": 0, "whole_gpu": False}
+        self.w.write_json_atomic(self.w.ALTERRA_DIR / "waiting-jobs/stalled.json", record)
+        self.attempt("--lock", "cpu", allowed=False)
+        result = subprocess.run(self.command("--lock", "cpu", wait=7), capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux GPU probe fixture")
+    def test_hung_gpu_probe_does_not_wedge_cpu_admission(self):
+        marker = self.home / "probed"
+        probe = self.home / "nvidia-smi"
+        probe.write_text('#!/bin/sh\ntouch "$HOME/probed"\nexec sleep 30\n')
+        probe.chmod(0o755)
+        os.environ["PATH"] = str(self.home) + os.pathsep + os.environ["PATH"]
+        result = subprocess.run(self.command("--lock", "cpu"), capture_output=True, timeout=8)
+        self.assertTrue(marker.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_whole_gpu_does_not_wait_for_render_queued_behind_its_lock(self):
         # A queued Python worker cannot run until this native job releases heavy.lock.
@@ -311,6 +369,188 @@ for _ in range(600):
                 _, stderr = gpu.communicate(timeout=10)
             self.assertEqual(gpu.returncode, 0, stderr)
         self.attempt("--lock", "cpu", "--reserve-vram-mib", "64")
+
+
+class WorkloadProfileTest(WorkerTestCase):
+    def test_explicit_workload_takes_precedence_over_the_executable(self):
+        for kind in ("bob", "rig", "motion", "mesh", "voice", "llm", "audio", "unreal-build",
+                     "unreal-headless", "blender", "compute", "render"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.w.infer_job_kind({"kind": kind}, "ffmpeg"), kind)
+        self.assertEqual(self.w.infer_job_kind({"kind": " TTS "}, "python"), "voice")
+        self.assertEqual(self.w.infer_job_kind({"kind": "Rigging"}, "blender"), "rig")
+
+    def test_inference_accepts_worker_and_controller_paths(self):
+        # The legacy CLI and remote worker are deployed as separate standalone scripts.
+        if os.name != "nt":
+            import runpy
+            legacy = runpy.run_path(str(WORKER.with_name("render-offload")))
+        for argv, expected in (
+            ([r"C:\Program Files\Bob\BOB.EXE", "codex"], "bob"),
+            (["{bob}", "codex"], "bob"),
+            (["/bin/gltfpack"], "mesh"),
+            ([r"C:\Tools\gltf-transform.cmd"], "mesh"),
+            (["dotnet", "Engine/UnrealBuildTool.dll"], "unreal-build"),
+            (["Tools/ue.sh", "build"], "unreal-build"),
+            (["bash", r"Tools\ue.sh", "BUILD"], "unreal-build"),
+            ([r"C:\UE\UnrealEditor-Cmd.exe", "Project.uproject", "-NullRHI"], "unreal-headless"),
+            (["bash", "Tools/ue.sh", "shot"], "unreal"),
+            (["UnrealEditor", "-nullrhi-disabled"], "unreal"),
+            (["python", "script.py", "-nullrhi"], "compute"),
+            (["/bin/ollama", "run"], "llm"),
+            (["ollama", "list"], "compute"),
+            ([r"C:\LLM\llama-cli.exe"], "llm"),
+            (["/bin/piper"], "voice"),
+            (["blender"], "render"),
+            (["ffmpeg"], "encode"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.w.infer_job_kind({"argv": argv}, argv[0]), expected)
+                if os.name != "nt":
+                    self.assertEqual(legacy["infer_kind_from_argv"](argv), expected)
+                    if expected.startswith("unreal"):
+                        self.assertTrue(legacy["is_remote_only_in_auto"](argv))
+                        self.assertTrue(legacy["is_remote_only_in_auto"](["python"], kind=expected))
+
+    def test_auto_lanes_respect_reservations_and_manual_locks(self):
+        w = self.w
+        for platform in ("linux", "win32", "darwin"):
+            with mock.patch.object(w.sys, "platform", platform):
+                cpu = w.LOCK_PATH if platform == "darwin" else w.CPU_LOCK_PATH
+                for kind in ("bob", "rigging", "motion", "mesh", "audio", "unreal-build", "unreal-headless"):
+                    spec = {"kind": kind, "reserved_vram_mib": 0}
+                    with self.subTest(platform=platform, kind=kind):
+                        self.assertEqual(w.choose_lock_path(spec, "python"), cpu)
+                        self.assertEqual(w.choose_lock_path(dict(spec, whole_gpu=True), "python"), w.LOCK_PATH)
+                        self.assertEqual(w.choose_lock_path(dict(spec, lock_mode="gpu"), "python"), w.LOCK_PATH)
+                        self.assertEqual(w.choose_lock_path(dict(spec, reserved_vram_mib=64), "python"), w.LOCK_PATH)
+                        self.assertIsNone(w.choose_lock_path(dict(spec, lock_mode="none"), "python"))
+                self.assertEqual(w.choose_lock_path({}, r"C:\UE\UnrealBuildTool.exe"), cpu)
+                for kind in ("tts", "voice", "llm"):
+                    self.assertEqual(w.choose_lock_path({"kind": kind}, "ffmpeg"), w.LOCK_PATH)
+                    self.assertEqual(w.choose_lock_path({"kind": kind, "lock_mode": "cpu"}, "python"), cpu)
+
+    def test_submit_and_exec_publish_only_declared_reservations_while_queued(self):
+        w = self.w
+        path = self.home / "job" / "spec.json"
+        for run, resources in (("rig", {"reserved_ram_mib": 2700, "reserved_vram_mib": 0}),
+                               ("voice", {"reserved_ram_mib": 0, "reserved_vram_mib": 5300}),
+                               ("legacy", {})):
+            state = self.runs / f"{run}.json"
+            w.write_json_atomic(path, {"argv": ["python", "script.py"], "kind": run, **resources})
+            with mock.patch.object(subprocess, "Popen") as spawn, contextlib.redirect_stdout(io.StringIO()):
+                spawn.return_value.pid = os.getpid()
+                w.cmd_submit(path, run)
+                submitted = json.loads(state.read_text(encoding="utf-8"))
+                with mock.patch.object(w, "WindowsJobObject", side_effect=RuntimeError("stop before locking")):
+                    with self.assertRaisesRegex(RuntimeError, "stop before locking"):
+                        w.cmd_exec(path, run_id=run)
+                spawn.assert_called_once()
+            for record in (submitted, json.loads(state.read_text(encoding="utf-8"))):
+                self.assertEqual(record["status"], "queued")
+                self.assertEqual({k: v for k, v in record.items() if k.startswith("reserved_")}, resources)
+
+    def test_blender_cpu_pass_does_not_inject_a_gpu_script(self):
+        w = self.w
+        path = self.home / "job" / "spec.json"
+        for kind, vram in (("rig", 0), ("motion", 0), ("rig", 1024), ("bake", 3000)):
+            w.write_json_atomic(path, {"argv": ["blender", "-b"], "kind": kind, "reserved_vram_mib": vram})
+            with mock.patch.object(w, "single_heavy_slot", return_value=False), \
+                 mock.patch.object(w, "memory_info_mib", return_value=(16384, 13000)), \
+                 mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError) as spawn:
+                self.assertEqual(w.cmd_exec(path, run_id=kind, quiet_stdout=True), 127)
+                self.assertEqual("-P" in spawn.call_args.args[0], bool(vram))
+
+
+class QueueProgressTest(WorkerTestCase):
+    def spec(self, **extra):
+        path = self.home / "job" / "spec.json"
+        self.w.write_json_atomic(path, {
+            "argv": ["python", "script.py"], "run_id": "older", "lock_mode": "gpu",
+            "wait_lock": 10, "min_disk_mib": 0, "min_free_mib": 0, **extra,
+        })
+        return path
+
+    def assert_later_job_can_start(self):
+        w = self.w
+        state = json.loads((self.runs / "older.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "queued")
+        held, slot = w.acquire_any_lock([w.LOCK_PATH], 0, run_id="later",
+                                        queued_ms=state["queued_ms"] + 1, fifo_lane="heavy")
+        w.release_lock(held)
+        self.assertEqual(slot, w.LOCK_PATH)
+
+    def test_whole_gpu_waiter_yields_primary_then_claims_both_in_order(self):
+        w = self.w
+        other = w.acquire_lock(w.HEAVY_SLOT1_PATH, 0)
+        self.addCleanup(lambda: not other.closed and w.release_lock(other))
+
+        def during_wait(_):
+            self.assert_later_job_can_start()
+            w.release_lock(other)
+            # With both lanes free, the older job has priority on both again.
+            for path in (w.LOCK_PATH, w.HEAVY_SLOT1_PATH):
+                self.assertTrue(w.has_older_lane_waiter("heavy", path.name, "later", 50, 2**63))
+
+        def check_launch(*args, **kwargs):
+            self.assertTrue(w.probe_lock_busy(w.LOCK_PATH))
+            self.assertTrue(w.probe_lock_busy(w.HEAVY_SLOT1_PATH))
+            raise FileNotFoundError
+
+        with mock.patch.object(time, "sleep", side_effect=during_wait) as sleep, \
+             mock.patch.object(w, "memory_info_mib", return_value=(16384, 13000)), \
+             mock.patch.object(subprocess, "Popen", side_effect=check_launch):
+            self.assertEqual(w.cmd_exec(self.spec(whole_gpu=True), quiet_stdout=True), 127)
+            sleep.assert_called_once()
+        self.assertFalse(w.probe_lock_busy(w.LOCK_PATH))
+        self.assertFalse(w.probe_lock_busy(w.HEAVY_SLOT1_PATH))
+
+    def test_lost_companion_race_releases_primary_even_on_timeout(self):
+        w = self.w
+        other = w.acquire_lock(w.HEAVY_SLOT1_PATH, 0)
+        self.addCleanup(w.release_lock, other)
+        # Simulate the other worker acquiring the companion just after our probe.
+        with mock.patch.object(w, "probe_lock_busy", return_value=False), \
+             self.assertRaisesRegex(SystemExit, "Worker busy"):
+            w.acquire_any_lock([w.LOCK_PATH], 0, paired_lock=w.HEAVY_SLOT1_PATH)
+        self.assertFalse(w.probe_lock_busy(w.LOCK_PATH))
+        self.assertTrue(w.probe_lock_busy(w.HEAVY_SLOT1_PATH))
+
+    def test_companion_wait_honors_cancel_and_pool_generation(self):
+        w = self.w
+        other = w.acquire_lock(w.HEAVY_SLOT1_PATH, 0)
+        self.addCleanup(w.release_lock, other)
+        cancel = self.home / "cancel"
+        with mock.patch.object(time, "sleep", side_effect=lambda _: cancel.touch()), \
+             self.assertRaisesRegex(KeyboardInterrupt, "Canceled"):
+            w.acquire_any_lock([w.LOCK_PATH], 10, paired_lock=w.HEAVY_SLOT1_PATH, cancel_file=cancel)
+        with mock.patch.object(w, "pool_generation", side_effect=[1, 2]), \
+             mock.patch.object(time, "sleep"), self.assertRaisesRegex(SystemExit, "Compute pool"):
+            w.acquire_any_lock([w.LOCK_PATH], 10, paired_lock=w.HEAVY_SLOT1_PATH, generation=1)
+        self.assertFalse(w.probe_lock_busy(w.LOCK_PATH))
+
+    def test_mac_memory_wait_releases_lanes_and_rechecks_budget_before_launch(self):
+        w = self.w
+        free = 4000
+
+        def during_wait(_):
+            nonlocal free
+            self.assert_later_job_can_start()
+            self.assertFalse(w.probe_lock_busy(w.HEAVY_SLOT1_PATH))
+            free = 6400
+
+        def check_launch(command, **kwargs):
+            self.assertTrue(w.probe_lock_busy(w.LOCK_PATH))
+            self.assertTrue(w.probe_lock_busy(w.HEAVY_SLOT1_PATH))
+            self.assertEqual(command[command.index("-m") + 1], str(free - w.MAC_HEADROOM_MIB))
+            raise FileNotFoundError
+
+        with mock.patch.object(w.sys, "platform", "darwin"), \
+             mock.patch.object(time, "sleep", side_effect=during_wait) as sleep, \
+             mock.patch.object(w, "memory_info_mib", side_effect=lambda: (16384, free)), \
+             mock.patch.object(subprocess, "Popen", side_effect=check_launch):
+            self.assertEqual(w.cmd_exec(self.spec(whole_gpu=True), quiet_stdout=True), 127)
+            sleep.assert_called_once()
 
 
 class MacWorkerTest(WorkerTestCase):

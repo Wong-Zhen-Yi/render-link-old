@@ -225,7 +225,7 @@ impl RendersView {
                 }
                 Ok(status) => {
                     if status.worker_update_required {
-                        self.switch_errors.insert(name.clone(), format!("Update the worker on {name}. The older worker can still accept jobs."));
+                        self.switch_errors.insert(name.clone(), format!("Update the worker on {name} when idle. Older workers may still accept jobs or stall the queue."));
                     }
                     true
                 }

@@ -61,6 +61,26 @@ pub async fn devices(as_json: bool) -> Result<i32> {
     Ok(0)
 }
 
+pub fn workloads(as_json: bool) -> Result<i32> {
+    let profiles = pool::workloads::PROFILES;
+    if as_json {
+        println!("{}", json!({"workloads": profiles}));
+    } else {
+        println!("{:<16} {:>5} {:>5}  Jobs", "Kind", "RAM", "VRAM");
+        for p in profiles {
+            println!(
+                "{:<16} {:>5} {:>5}  {}",
+                p.kind, p.reserve_ram_mib, p.reserve_vram_mib, p.jobs
+            );
+        }
+        println!(
+            "Estimates in MiB. Use --kind with run, submit or map. Pin model jobs to a prepared target."
+        );
+        println!("Only independent non-Blender commands can use map. See rl map --help.");
+    }
+    Ok(0)
+}
+
 pub fn history(query: Option<&str>, limit: usize, as_json: bool) -> Result<i32> {
     let cfg = PoolConfig::load()?;
     let query = query.unwrap_or_default().to_lowercase();

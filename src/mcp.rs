@@ -33,6 +33,7 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const INSTRUCTIONS: &str = "Render Link schedules heavy commands (renders, bakes, Unreal, encodes, \
 builds, test runs, sweeps) across your computers behind shared CPU/GPU locks and a RAM/VRAM load \
 guard, using Computer Link (`cl`) for fast LAN/Tailscale transport. \
+Use `pool_workloads` for job kinds, CPU/GPU estimates and examples. Pin model jobs to a prepared target. \
 Call `pool_status` first for a one-shot overview of machines, RAM, GPU/VRAM, locks, shared mount, \
 active jobs, and recent pool joins. Use `pool_joins` with `after` set to `join_cursor` and a positive `timeout_seconds` to wait for new participants. \
 A join does not grant access or guarantee capacity. Check `pool_status` before scheduling. \
@@ -374,6 +375,13 @@ fn via_schema() -> Value {
 fn tools() -> Value {
     let mut list = vec![
         json!({
+            "name": "pool_workloads",
+            "title": "List delegatable workloads",
+            "description": "List job kinds and default reservations in MiB. The host needs the executable, model and project data.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
             "name": "pool_status",
             "title": "Inspect compute pool",
             "description": "One-shot overview of this computer and all enabled compute pool peers: \
@@ -436,15 +444,9 @@ fn tools() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
                     "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string" },
+                    "kind": { "type": "string", "description": "See pool_workloads for scheduling defaults." },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
-                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
-                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
-                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
-                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string" },
-                    "whole_gpu": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false },
                 },
                 "required": ["command"],
@@ -477,15 +479,9 @@ fn tools() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
                     "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string" },
+                    "kind": { "type": "string", "description": "See pool_workloads for scheduling defaults." },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
-                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
-                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
-                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
-                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string" },
-                    "whole_gpu": { "type": "boolean", "default": false },
                 },
                 "required": ["command"],
             },
@@ -557,6 +553,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "target": { "type": "string", "default": "auto", "description": "Pin all chunks to local or one worker, overriding split." },
                     "items": { "type": "array", "items": { "type": "string" } },
                     "items_file": { "type": "string" },
                     "glob": { "type": "string" },
@@ -565,7 +562,7 @@ fn tools() -> Value {
                     "split": { "type": "boolean", "default": true },
                     "room_workers": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
                     "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "cpu" },
+                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
                     "via": via_schema(),
                     "job": { "type": "string" },
                     "sync_in": { "type": "array", "items": { "type": "string" } },
@@ -579,7 +576,7 @@ fn tools() -> Value {
                     "shared_dir": { "type": "string" },
                     "cwd": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "kind": { "type": "string" },
+                    "kind": { "type": "string", "description": "See pool_workloads for scheduling defaults." },
                     "py_env": { "type": "string" },
                     "py_deps": { "type": "array", "items": { "type": "string" } },
                     "retries": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0 },
@@ -606,7 +603,23 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
         }),
     ];
+    let resource_fields = json!({
+        "reserve_ram_mib": { "type": "integer", "minimum": 0 },
+        "reserve_vram_mib": { "type": "integer", "minimum": 0 },
+        "memory_limit_mib": { "type": "integer", "minimum": 0 },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "owner": { "type": "string" },
+        "whole_gpu": { "type": "boolean", "default": false },
+    });
     for tool in &mut list {
+        if matches!(
+            tool["name"].as_str(),
+            Some("pool_run" | "pool_submit" | "pool_map")
+        ) {
+            for (name, schema) in resource_fields.as_object().unwrap() {
+                tool["inputSchema"]["properties"][name] = schema.clone();
+            }
+        }
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
     Value::Array(list)
@@ -622,6 +635,12 @@ async fn call(params: &Value) -> std::result::Result<Value, (i64, String)> {
         Some(args) => args.clone(),
     };
     let outcome = match name {
+        "pool_workloads" => {
+            with(args, |_: NoArgs| async {
+                Reply::json(&json!({"workloads": pool::workloads::PROFILES}), false)
+            })
+            .await
+        }
         "pool_status" => with(args, pool_status_tool).await,
         "pool_joins" => with(args, pool_joins_tool).await,
         "pool_watch" => with(args, pool_watch_tool).await,
@@ -796,6 +815,14 @@ struct PoolCancelToolArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PoolMapToolArgs {
+    target: Option<String>,
+    reserve_ram_mib: Option<u64>,
+    reserve_vram_mib: Option<u64>,
+    memory_limit_mib: Option<u64>,
+    priority: Option<u8>,
+    owner: Option<String>,
+    #[serde(default)]
+    whole_gpu: bool,
     command: Vec<String>,
     #[serde(default)]
     items: Vec<String>,
@@ -1041,7 +1068,7 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
     };
     let lock = match args.lock.as_deref() {
         Some(v) => pool::LockMode::parse(v)?,
-        None => pool::LockMode::Cpu,
+        None => pool::LockMode::Auto,
     };
     let items = pool::exec::expand_item_list(
         &args.items,
@@ -1054,31 +1081,41 @@ async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
         chunk_size: args.chunk_size.unwrap_or(1),
         split: args.split.unwrap_or(true),
         room_workers: args.room_workers.unwrap_or(2),
-        gpu_slots: args.gpu_slots.unwrap_or(1),
-        lock,
-        via,
-        job: args.job,
-        sync_in: args.sync_in,
-        files: args.files,
-        excludes: args.exclude,
-        sync_delete: args.sync_delete,
-        checksum: args.checksum,
-        out: args.out,
-        shared_dir: args.shared_dir,
-        cwd: args.cwd,
-        env: args.env,
-        kind: args.kind,
-        py_env: args.py_env,
-        py_deps: args.py_deps,
         retries: args.retries,
         fail_fast: args.fail_fast,
-        wait_secs: args.wait_seconds.unwrap_or(300).clamp(1, 604_800),
-        timeout_secs: args.timeout_seconds,
-        local_min_free_mib: cfg.local_min_free_mib,
-        keep_remote: false,
-        dry_run: args.dry_run,
-        capture_output: true,
-        command: args.command,
+        run: pool::exec::RunOptions {
+            target: args.target.unwrap_or_else(|| "auto".into()),
+            reserve_ram_mib: args.reserve_ram_mib,
+            reserve_vram_mib: args.reserve_vram_mib,
+            memory_limit_mib: args.memory_limit_mib,
+            priority: args.priority,
+            owner: args.owner,
+            whole_gpu: args.whole_gpu,
+            gpu_slots: args.gpu_slots.unwrap_or(1),
+            lock,
+            via,
+            job: args.job,
+            sync_in: args.sync_in,
+            files: args.files,
+            excludes: args.exclude,
+            sync_delete: args.sync_delete,
+            checksum: args.checksum,
+            out: args.out,
+            shared_dir: args.shared_dir,
+            cwd: args.cwd,
+            env: args.env,
+            kind: args.kind,
+            py_env: args.py_env,
+            py_deps: args.py_deps,
+
+            wait_secs: args.wait_seconds.unwrap_or(300).clamp(1, 604_800),
+            timeout_secs: args.timeout_seconds,
+            local_min_free_mib: cfg.local_min_free_mib,
+            keep_remote: false,
+            dry_run: args.dry_run,
+            capture_output: true,
+            command: args.command,
+        },
     };
     let rep = pool::exec::run_map(&cfg, opts).await?;
     Reply::json(&rep, !rep.ok)
@@ -1099,6 +1136,31 @@ async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workload_catalog_and_mapped_reservations_are_available_to_agents() {
+        let result = call(&json!({"name":"pool_workloads"})).await.unwrap();
+        let catalog: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            catalog["workloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["kind"] == "voice")
+        );
+        let result = call(&json!({"name":"pool_map", "arguments": {
+            "target":"local", "kind":"llm", "reserve_vram_mib": 4800, "priority": 41,
+            "items":["a","b"], "command":["python","script.py","{item}"], "dry_run":true
+        }}))
+        .await
+        .unwrap();
+        let report: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["plan"]["reserve_vram_mib"], 4800);
+        assert_eq!(report["plan"]["priority"], 41);
+        assert_eq!(report["plan"]["lock"], "gpu");
+    }
 
     #[test]
     fn initialize_and_list_tools_expose_all_pool_tools() {
@@ -1126,6 +1188,7 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         for expected in [
+            "pool_workloads",
             "pool_status",
             "pool_joins",
             "pool_watch",

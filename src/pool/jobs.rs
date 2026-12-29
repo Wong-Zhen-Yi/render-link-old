@@ -20,11 +20,12 @@ use tokio::process::Command;
 
 use super::exec::{
     ActiveJobGuard, DEFAULT_EXCLUDES, LocalJobStageLock, RunOptions, admit_local_job, bound_output,
-    collect_out_files, default_local_python, infer_kind, job_resources_for, markdown_images_for,
+    collect_out_files, default_local_python, job_resources_for, markdown_images_for,
     missing_program_error, pick_target_worker, readable_job_label, run_cl_sync,
     shared_name_from_arg, short_id, stage_local_inputs, stage_remote_inputs, validate_job_name,
 };
 use super::guard::{self, JobResources};
+use super::workloads::infer_kind;
 use super::{
     LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, hide_window, home_dir, local_memory_mib,
 };
@@ -550,7 +551,7 @@ async fn submit_remote_worker(
         "memory_limit_mib": res.memory_limit_mib,
         "managed_by_pool": true,
         "whole_gpu": res.whole_gpu,
-        "lock_mode": opts.lock.as_str(),
+        "lock_mode": opts.effective_lock(&res).as_str(),
         "gpu_slots": effective_gpu_slots,
         "py_env": opts.py_env,
         "py_deps": opts.py_deps,

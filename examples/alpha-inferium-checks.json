@@ -1,0 +1,33 @@
+{
+  "name": "alpha-checks",
+  "tasks": [
+    {
+      "id": "volute-clasp",
+      "target": "local",
+      "kind": "bob",
+      "owner": "Alpha Inferium",
+      "files": ["models/volute/clasp.pipe"],
+      "cmd": ["bob", "codex", "--solid", "{in}/clasp.pipe"],
+      "timeout_secs": 120
+    },
+    {
+      "id": "installed-audio",
+      "target": "local",
+      "kind": "audio",
+      "owner": "Alpha Inferium",
+      "cwd": ".",
+      "cmd": ["python", "-B", "audio/check.py", "--installed"],
+      "timeout_secs": 120
+    },
+    {
+      "id": "gameplay",
+      "target": "local",
+      "kind": "test",
+      "owner": "Alpha Inferium",
+      "cwd": ".",
+      "map": ["looks", "soldiers", "motion", "crawler", "guns", "operations"],
+      "cmd": ["python", "-B", "unreal/Tools/check_rules.py", "{item}"],
+      "timeout_secs": 120
+    }
+  ]
+}

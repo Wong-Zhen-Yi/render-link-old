@@ -56,6 +56,13 @@ pub struct PipelineTask {
     pub gpu_slots: Option<u8>,
     #[serde(default)]
     pub kind: Option<String>,
+    pub reserve_ram_mib: Option<u64>,
+    pub reserve_vram_mib: Option<u64>,
+    pub memory_limit_mib: Option<u64>,
+    pub priority: Option<u8>,
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub whole_gpu: bool,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -498,7 +505,40 @@ async fn execute_pipeline_task(
     let out = task.out.clone().or(default_out);
     let shared_dir = task.shared_dir.clone().or(default_shared);
 
-    if task.is_map() {
+    let is_map = task.is_map();
+    let opts = RunOptions {
+        target: task.target.unwrap_or_else(|| "auto".to_owned()),
+        via,
+        job: Some(job_name),
+        sync_in,
+        files,
+        excludes,
+        sync_delete,
+        checksum: task.checksum.unwrap_or(false),
+        out,
+        shared_dir,
+        cwd: task.cwd,
+        env: task.env,
+        lock,
+        gpu_slots: task.gpu_slots.unwrap_or(1),
+        kind: task.kind,
+        py_env: task.py_env,
+        py_deps: task.py_deps,
+        wait_secs: task.wait_secs.unwrap_or(if is_map { 3600 } else { 300 }),
+        timeout_secs: task.timeout_secs,
+        local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+        reserve_ram_mib: task.reserve_ram_mib,
+        reserve_vram_mib: task.reserve_vram_mib,
+        memory_limit_mib: task.memory_limit_mib,
+        priority: task.priority,
+        owner: task.owner,
+        whole_gpu: task.whole_gpu,
+        keep_remote: true,
+        dry_run: false,
+        capture_output,
+        command: task.cmd,
+    };
+    if is_map {
         let items = match expand_item_list(
             &task.map,
             task.map_file.as_deref(),
@@ -522,31 +562,9 @@ async fn execute_pipeline_task(
             chunk_size: task.chunk_size.unwrap_or(1),
             split: task.split.unwrap_or(true),
             room_workers: task.room_workers.unwrap_or(2),
-            gpu_slots: task.gpu_slots.unwrap_or(1),
-            lock,
-            via,
-            job: Some(job_name),
-            sync_in,
-            files,
-            excludes,
-            sync_delete,
-            checksum: task.checksum.unwrap_or(false),
-            out,
-            shared_dir,
-            cwd: task.cwd,
-            env: task.env,
-            kind: task.kind,
-            py_env: task.py_env,
-            py_deps: task.py_deps,
             retries: task.retries,
             fail_fast: false,
-            wait_secs: task.wait_secs.unwrap_or(3600),
-            timeout_secs: task.timeout_secs,
-            local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
-            keep_remote: true,
-            dry_run: false,
-            capture_output,
-            command: task.cmd,
+            run: opts,
         };
         return match run_map(cfg, opts).await {
             Ok(rep) => TaskOutcome {
@@ -572,38 +590,6 @@ async fn execute_pipeline_task(
         };
     }
 
-    let opts = RunOptions {
-        target: task.target.unwrap_or_else(|| "auto".to_owned()),
-        via,
-        job: Some(job_name),
-        sync_in,
-        files,
-        excludes,
-        sync_delete,
-        checksum: task.checksum.unwrap_or(false),
-        out,
-        shared_dir,
-        cwd: task.cwd,
-        env: task.env,
-        lock,
-        gpu_slots: task.gpu_slots.unwrap_or(1),
-        kind: task.kind,
-        py_env: task.py_env,
-        py_deps: task.py_deps,
-        wait_secs: task.wait_secs.unwrap_or(300),
-        timeout_secs: task.timeout_secs,
-        local_min_free_mib: task.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
-        reserve_ram_mib: None,
-        reserve_vram_mib: None,
-        memory_limit_mib: None,
-        priority: None,
-        owner: None,
-        whole_gpu: false,
-        keep_remote: true,
-        dry_run: false,
-        capture_output,
-        command: task.cmd,
-    };
     let mut attempts = 0;
     loop {
         attempts += 1;
@@ -667,6 +653,12 @@ mod tests {
             lock: None,
             gpu_slots: None,
             kind: None,
+            reserve_ram_mib: None,
+            reserve_vram_mib: None,
+            memory_limit_mib: None,
+            priority: None,
+            owner: None,
+            whole_gpu: false,
             cwd: None,
             env: HashMap::new(),
             sync_in: None,

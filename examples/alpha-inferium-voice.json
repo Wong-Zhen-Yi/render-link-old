@@ -1,0 +1,24 @@
+{
+  "name": "alpha-voice",
+  "tasks": [
+    {
+      "id": "radio-takes",
+      "owner": "Alpha Inferium",
+      "target": "local",
+      "cwd": ".",
+      "out": "takes",
+      "kind": "voice",
+      "lock": "cpu",
+      "reserve_vram_mib": 0,
+      "wait_secs": 300,
+      "timeout_secs": 180,
+      "map": ["line001", "line002"],
+      "cmd": [
+        "python", "-B", "-m", "piper_tts",
+        "--model", "voice.onnx",
+        "--input-file", "lines/{item}.txt",
+        "--output-file", "{out}/{item}.wav"
+      ]
+    }
+  ]
+}

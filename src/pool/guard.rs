@@ -136,31 +136,19 @@ impl JobResources {
         owner_override: Option<&str>,
         whole_gpu_override: bool,
     ) -> Self {
-        let is_unreal = kind.eq_ignore_ascii_case("unreal")
-            || command.iter().any(|arg| {
-                let lower = arg.to_ascii_lowercase();
-                lower.contains("unrealeditor")
-                    || lower.contains("runuat")
-                    || lower.ends_with(".uproject")
-                    || lower.ends_with("/ue.sh")
-                    || lower == "ue.sh"
-            });
         let big_box = target_ram_total_mib.unwrap_or(16_384) > 18_432;
-        let (def_ram, def_vram, def_limit, def_whole_gpu) = if is_unreal {
-            // Unreal does not block other GPU jobs by default; opt in with --whole-gpu.
-            let vram = if whole_gpu_override { 7500 } else { 4000 };
-            (6144, vram, if big_box { 12_288 } else { 8192 }, false)
+        // Keep the Unreal safety margin for wrapped commands with a generic tag.
+        let profile = if super::workloads::is_unreal_job(kind, command)
+            && !matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "unreal-build" | "unreal-headless"
+            ) {
+            "unreal"
         } else {
-            match kind.to_ascii_lowercase().as_str() {
-                "render" | "blender" | "bake" => {
-                    (2560, 3500, if big_box { 12_288 } else { 6144 }, false)
-                }
-                "build" | "cargo" => (2560, 0, if big_box { 12_288 } else { 6144 }, false),
-                "encode" | "media" => (1024, 1500, 4096, false),
-                "test" => (1024, 0, if big_box { 8192 } else { 4096 }, false),
-                _ => (1024, 0, if big_box { 8192 } else { 4096 }, false),
-            }
+            kind
         };
+        let (def_ram, def_vram, def_limit) =
+            super::workloads::defaults(profile, big_box, whole_gpu_override);
         let owner = owner_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -176,7 +164,7 @@ impl JobResources {
             },
             priority: priority_override.unwrap_or(50).min(100),
             owner,
-            whole_gpu: whole_gpu_override || def_whole_gpu,
+            whole_gpu: whole_gpu_override,
         }
     }
 }
@@ -399,6 +387,10 @@ struct ActiveJobMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitingReservation {
+    // Remain a non-reserving lane waiter, including for older guards. During
+    // the retry delay another job can use a slot we just found unsuitable.
+    #[serde(default)]
+    pub retry_after_ms: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lane: String,
     pub run_id: String,
@@ -582,9 +574,11 @@ impl WaitingReservation {
         if self.lane == LocalLane::Unlocked.name() {
             return false;
         }
+        let now = now_ms();
         native_waiters(dir).any(|(_, other)| {
             other.run_id != self.run_id
                 && other.reason == LANE_QUEUE
+                && other.retry_after_ms <= now
                 && other.lane == self.lane
                 && (other.priority > self.priority
                     || (other.priority == self.priority
@@ -678,19 +672,39 @@ fn sample_nvidia_gpu() -> GpuSample {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::CREATE_NO_WINDOW);
         }
-        let Ok(out) = cmd
+        // Admission may be holding the launch gate. A stuck driver must not
+        // keep the next CPU job from starting. The query returns one short
+        // CSV row per card, so we can wait before reading the pipe.
+        let Ok(mut probe) = cmd
             .args([
                 "--query-gpu=name,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ])
             .stdin(std::process::Stdio::null())
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
         else {
             return GpuSample::default();
         };
-        if !out.status.success() {
-            return GpuSample::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match probe.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return GpuSample::default(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    let _ = probe.kill();
+                    let _ = probe.wait();
+                    return GpuSample::default();
+                }
+            }
         }
+        let Ok(out) = probe.wait_with_output() else {
+            return GpuSample::default();
+        };
         let text = String::from_utf8_lossy(&out.stdout);
         let Some(first) = text.lines().next() else {
             return GpuSample::default();
@@ -751,6 +765,15 @@ fn heavy_family(proc: &ProcessInfo) -> Option<&'static str> {
         Some("python")
     } else if base == "cargo" || base == "rustc" {
         Some("cargo")
+    } else if matches!(
+        base,
+        "ollama" | "llama-server" | "llama-cli" | "ollama_llama_server"
+    ) {
+        Some("llm")
+    } else if base == "piper" {
+        Some("voice")
+    } else if base == "ffmpeg" {
+        Some("ffmpeg")
     } else if base == "bob" {
         Some("bob")
     } else {
@@ -877,27 +900,9 @@ fn read_active_jobs(
             "running".to_owned()
         };
         let whole_gpu = meta.whole_gpu;
-        let reserved_ram_mib = meta.reserved_ram_mib.unwrap_or_else(|| {
-            match meta.kind.to_ascii_lowercase().as_str() {
-                "unreal" => 6144,
-                "render" | "blender" | "bake" | "build" => 2560,
-                _ => 1024,
-            }
-        });
-        let reserved_vram_mib = meta.reserved_vram_mib.unwrap_or_else(|| {
-            if whole_gpu {
-                7500
-            } else if meta.kind.eq_ignore_ascii_case("unreal") {
-                4000
-            } else if matches!(
-                meta.kind.to_ascii_lowercase().as_str(),
-                "render" | "blender" | "bake"
-            ) {
-                3500
-            } else {
-                0
-            }
-        });
+        let (ram, vram, _) = super::workloads::defaults(&meta.kind, false, whole_gpu);
+        let reserved_ram_mib = meta.reserved_ram_mib.unwrap_or(ram);
+        let reserved_vram_mib = meta.reserved_vram_mib.unwrap_or(vram);
         jobs.push(ManagedJobInfo {
             submitted_by: meta.submitted_by,
             run_id,
@@ -1065,27 +1070,9 @@ fn read_waiting_jobs(
             waiting_pids.insert(wp);
             seen_ids.insert(st.run_id.clone());
             let whole_gpu = st.whole_gpu;
-            let reserved_ram_mib = st.reserved_ram_mib.unwrap_or_else(|| {
-                match st.kind.to_ascii_lowercase().as_str() {
-                    "unreal" => 6144,
-                    "render" | "blender" | "bake" | "build" => 2560,
-                    _ => 1024,
-                }
-            });
-            let reserved_vram_mib = st.reserved_vram_mib.unwrap_or_else(|| {
-                if whole_gpu {
-                    7500
-                } else if st.kind.eq_ignore_ascii_case("unreal") {
-                    4000
-                } else if matches!(
-                    st.kind.to_ascii_lowercase().as_str(),
-                    "render" | "blender" | "bake"
-                ) {
-                    3500
-                } else {
-                    0
-                }
-            });
+            let (ram, vram, _) = super::workloads::defaults(&st.kind, false, whole_gpu);
+            let reserved_ram_mib = st.reserved_ram_mib.unwrap_or(ram);
+            let reserved_vram_mib = st.reserved_vram_mib.unwrap_or(vram);
             out.push(WaitingJobInfo {
                 submitted_by: st.submitted_by,
                 run_id: st.run_id,
@@ -2543,6 +2530,7 @@ mod tests {
     fn native_queue_orders_live_peers_only_within_the_same_lane() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut ticket = WaitingReservation {
+            retry_after_ms: 0,
             run_id: "build".into(),
             job: "build".into(),
             owner: "test".into(),

@@ -246,9 +246,11 @@ fn worker_path() -> Result<PathBuf> {
 
 fn needs_update(worker: &Path) -> Result<bool> {
     match fs::read_to_string(worker) {
-        Ok(text) => Ok(!text
-            .lines()
-            .any(|line| line.starts_with("POOL_PARTICIPATION_VERSION = "))),
+        Ok(text) => Ok(!text.lines().any(|line| {
+            line.strip_prefix("POOL_PARTICIPATION_VERSION = ")
+                .and_then(|version| version.trim().parse::<u32>().ok())
+                .is_some_and(|version| version >= 2)
+        })),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -349,6 +351,21 @@ mod tests {
         cfg.excluded.clear();
         cfg.workers[0].enabled = false;
         assert!(remote_command(&cfg, "test-worker", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn offer_queue_update_for_v1_workers_without_downgrading_newer_ones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = dir.path().join("render-worker.py");
+        assert!(!needs_update(&worker)?);
+        for version in [1, 2, 3] {
+            fs::write(
+                &worker,
+                format!("POOL_PARTICIPATION_VERSION = {version}\r\n"),
+            )?;
+            assert_eq!(needs_update(&worker)?, version < 2);
+        }
         Ok(())
     }
 
