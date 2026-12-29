@@ -30,6 +30,8 @@ use crate::process::{self as activity, ProcessInfo};
 
 /// Default TCP port for Render Link's read-only HTTP load-guard snapshot server.
 pub const DEFAULT_GUARD_PORT: u16 = 47825;
+/// Includes a cold Computer Link device lookup and the guard HTTP request.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use super::{
     LockMode, PoolConfig, home_dir, jobs::is_local_pid_alive, local_commit_memory_mib,

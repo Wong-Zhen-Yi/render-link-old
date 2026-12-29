@@ -39,8 +39,6 @@ use crate::util::open_in_file_manager;
 
 /// Maximum number of image records indexed separately from the object gallery.
 const MAX_FRAMES: usize = 512;
-/// Per-peer timeout for `Request::PoolGuard`.
-const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum interval between automatic remote SSH `list_jobs` refreshes when
 /// live guard run IDs change.
 const REMOTE_AUTO_DEBOUNCE: Duration = Duration::from_secs(10);
@@ -593,7 +591,7 @@ impl Gui {
                 asks.spawn(async move {
                     let start = Instant::now();
                     let snap = tokio::time::timeout(
-                        GUARD_TIMEOUT,
+                        guard::PROBE_TIMEOUT,
                         guard::fetch_remote_snapshot(&peer.device, port),
                     )
                     .await

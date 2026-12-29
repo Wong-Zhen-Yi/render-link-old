@@ -989,7 +989,9 @@ fn hint_for(hints: &HashMap<String, DeviceSurveyHint>, worker: &WorkerConfig) ->
 }
 
 async fn query_cl_devices() -> Option<Vec<DeviceEntry>> {
-    survey_devices(std::time::Duration::from_secs(5)).await
+    // Computer Link can spend five seconds probing an online PC that isn't
+    // hosting. Allow time for it to return the device's address afterwards.
+    survey_devices(std::time::Duration::from_secs(8)).await
 }
 
 async fn survey_devices(timeout: std::time::Duration) -> Option<Vec<DeviceEntry>> {

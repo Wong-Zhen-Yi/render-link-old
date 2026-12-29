@@ -1,5 +1,4 @@
 //! Terminal views use the same pool, job records and signed releases as the desktop.
-use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -152,7 +151,7 @@ enum GuardHealth {
 
 async fn probe_guard(host: &str, port: u16) -> GuardHealth {
     match tokio::time::timeout(
-        Duration::from_secs(6),
+        guard::PROBE_TIMEOUT,
         guard::fetch_remote_snapshot(host, port),
     )
     .await
