@@ -482,10 +482,10 @@ fn remote_extract_cmd(os: &str, rel: &str, delete: bool) -> String {
         let dir = format!(r#"%USERPROFILE%\{win_rel}"#);
         if delete {
             format!(
-                r#"cmd /c "if exist "{dir}" rmdir /s /q "{dir}" & mkdir "{dir}" && tar -xf - -C "{dir}"""#
+                r#"(if exist "{dir}" rmdir /s /q "{dir}") & mkdir "{dir}" && tar -xf - -C "{dir}""#
             )
         } else {
-            format!(r#"cmd /c "if not exist "{dir}" mkdir "{dir}" && tar -xf - -C "{dir}"""#)
+            format!(r#"(if not exist "{dir}" mkdir "{dir}") && tar -xf - -C "{dir}""#)
         }
     } else if delete {
         format!(r#"rm -rf "$HOME/{rel}" && mkdir -p "$HOME/{rel}" && tar -xf - -C "$HOME/{rel}""#)
@@ -498,7 +498,7 @@ fn remote_pack_cmd(os: &str, rel: &str) -> String {
     if os.eq_ignore_ascii_case("windows") {
         let win_rel = rel.replace('/', "\\");
         let dir = format!(r#"%USERPROFILE%\{win_rel}"#);
-        format!(r#"cmd /c "if exist "{dir}" tar -cf - -C "{dir}" .""#)
+        format!(r#"if exist "{dir}" tar -cf - -C "{dir}" ."#)
     } else {
         format!(r#"if [ -d "$HOME/{rel}" ]; then tar -cf - -C "$HOME/{rel}" .; fi"#)
     }

@@ -211,6 +211,8 @@ def ssh_argv(device: str, remote_cmd: str, *, via: str = "auto") -> list[str]:
         "-oServerAliveInterval=15",
         "-oServerAliveCountMax=3",
         "-oStrictHostKeyChecking=accept-new",
+        "-oIgnoreUnknown=WarnWeakCrypto",
+        "-oWarnWeakCrypto=no",
         "--",
         dest,
         remote_cmd,
@@ -242,7 +244,7 @@ def ssh_send_files(device: str, files: list[Path], remote_rel: str, *, via: str 
         return
     win_rel = _win_rel(remote_rel)
     dir_win = rf"%USERPROFILE%\{win_rel}"
-    extract_cmd = rf'cmd /c "if not exist "{dir_win}" mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+    extract_cmd = rf'(if not exist "{dir_win}" mkdir "{dir_win}") && tar -xf - -C "{dir_win}"'
     proc = subprocess.Popen(
         ssh_argv(device, extract_cmd, via=via),
         stdin=subprocess.PIPE,
@@ -275,9 +277,9 @@ def ssh_sync_push(
     win_rel = _win_rel(remote_rel)
     dir_win = rf"%USERPROFILE%\{win_rel}"
     if delete:
-        extract_cmd = rf'cmd /c "if exist "{dir_win}" rmdir /s /q "{dir_win}" & mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+        extract_cmd = rf'(if exist "{dir_win}" rmdir /s /q "{dir_win}") & mkdir "{dir_win}" && tar -xf - -C "{dir_win}"'
     else:
-        extract_cmd = rf'cmd /c "if not exist "{dir_win}" mkdir "{dir_win}" && tar -xf - -C "{dir_win}""'
+        extract_cmd = rf'(if not exist "{dir_win}" mkdir "{dir_win}") && tar -xf - -C "{dir_win}"'
     pats = excludes or []
     now_s = int(time.time())
     proc = subprocess.Popen(
@@ -325,7 +327,7 @@ def ssh_sync_pull(
 ) -> int:
     win_rel = _win_rel(remote_rel)
     dir_win = rf"%USERPROFILE%\{win_rel}"
-    pack_cmd = rf'cmd /c "if exist "{dir_win}" tar -cf - -C "{dir_win}" ."'
+    pack_cmd = rf'if exist "{dir_win}" tar -cf - -C "{dir_win}" .'
     proc = subprocess.Popen(
         ssh_argv(device, pack_cmd, via=via),
         stdin=subprocess.DEVNULL,
