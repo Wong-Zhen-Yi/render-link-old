@@ -253,8 +253,8 @@ pub async fn discover_devices(timeout: Duration) -> Option<Vec<PeerDevice>> {
     Some(devices)
 }
 
-/// Resolves a peer device name (e.g. `room-pc`) to its Tailscale IP address using
-/// a 60-second cache backed by `tailscale status --json`.
+/// Resolves a peer device name (e.g. `room-pc`) to a reachable IP or host using
+/// a 60-second cache backed by `tailscale status --json` and `~/.ssh/config` (`ssh -G`).
 pub async fn resolve_device_address(device: &str) -> Option<String> {
     let trimmed = device.trim();
     if trimmed.parse::<IpAddr>().is_ok() {
@@ -269,18 +269,43 @@ pub async fn resolve_device_address(device: &str) -> Option<String> {
     {
         return Some(ip.clone());
     }
-    let devices = discover_devices(Duration::from_secs(5)).await?;
-    devices
-        .into_iter()
-        .find(|d| {
-            hint_key(&d.name) == key
-                || d.dns_name
-                    .as_deref()
-                    .is_some_and(|dns| dns.eq_ignore_ascii_case(&lower) || hint_key(dns) == key)
+    if let Some(devices) = discover_devices(Duration::from_secs(5)).await
+        && let Some(ip) = devices
+            .into_iter()
+            .find(|d| {
+                hint_key(&d.name) == key
+                    || d.dns_name
+                        .as_deref()
+                        .is_some_and(|dns| dns.eq_ignore_ascii_case(&lower) || hint_key(dns) == key)
+            })
+            .and_then(|d| d.address)
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+    {
+        return Some(ip);
+    }
+    // Fall back to `~/.ssh/config` (`HostName`) so SSH aliases like `room-pc`
+    // also resolve cleanly for HTTP load-guard probes on port 47825.
+    if is_safe_ssh_host_token(trimmed)
+        && let Some(cfg) = query_ssh_g(&ssh_exe(), trimmed).await
+        && let Some(host) = cfg.hostname.map(|h| h.trim().to_owned()).filter(|h| {
+            !h.is_empty() && (h.parse::<IpAddr>().is_ok() || !h.eq_ignore_ascii_case(trimmed))
         })
-        .and_then(|d| d.address)
-        .map(|a| a.trim().to_owned())
-        .filter(|a| !a.is_empty())
+    {
+        if let Ok(mut guard) = addr_cache().lock() {
+            let map = match guard.as_mut() {
+                Some((_, m)) => m,
+                None => {
+                    *guard = Some((Instant::now(), HashMap::new()));
+                    &mut guard.as_mut().unwrap().1
+                }
+            };
+            map.insert(lower, host.clone());
+            map.insert(key, host.clone());
+        }
+        return Some(host);
+    }
+    None
 }
 
 fn is_safe_ssh_host_token(host: &str) -> bool {
@@ -407,6 +432,8 @@ pub fn ssh_command_for_dest(worker: &WorkerConfig, dest: &str, remote_cmd: &str)
         "-oServerAliveInterval=15",
         "-oServerAliveCountMax=3",
         "-oStrictHostKeyChecking=accept-new",
+        "-oIgnoreUnknown=WarnWeakCrypto",
+        "-oWarnWeakCrypto=no",
     ]);
     if let Some(port) = worker.ssh_port {
         cmd.arg("-p").arg(port.to_string());

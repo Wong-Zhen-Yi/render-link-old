@@ -203,7 +203,11 @@ impl PoolConfig {
                     .unwrap_or("windows")
                     .to_owned();
                 if let Some(sr) = val.get("staging_root").and_then(|v| v.as_str()) {
-                    staging_root = sr.to_owned();
+                    staging_root = if sr.eq_ignore_ascii_case("cl-renders") {
+                        "rl-renders".to_owned()
+                    } else {
+                        sr.to_owned()
+                    };
                 }
                 workers.push(WorkerConfig {
                     name: name.clone(),

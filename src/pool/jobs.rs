@@ -480,13 +480,13 @@ async fn submit_remote_worker(
 ) -> Result<SubmitReport> {
     let t0 = Instant::now();
     let via = opts.via;
-    let root = &cfg.remote_staging_root;
-    let remote_job_rel = format!("{root}/{job_id}");
 
     // Held until the worker has the run on record, so a second submit with the
     // same job name sees this one and uploads into its own folder.
     let stage_lock = LocalJobStageLock::acquire(&worker.name, job_id, opts.wait_secs).await?;
     let plan = stage_remote_inputs(cfg, worker, opts, job_id, run_id, false).await?;
+    let root = &plan.staging_root;
+    let remote_job_rel = format!("{root}/{job_id}");
 
     let shared_name = shared_name_from_arg(opts.shared_dir.as_deref());
     let spec_name = format!("job.{run_id}.json");

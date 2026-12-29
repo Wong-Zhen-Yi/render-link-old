@@ -972,6 +972,7 @@ impl LocalJobStageLock {
 
 #[derive(Debug, Clone)]
 pub(super) struct StagePlan {
+    pub(super) staging_root: String,
     pub(super) out_subdir: String,
     pub(super) staged_in_rel: Option<String>,
 }
@@ -1491,9 +1492,9 @@ pub(super) async fn stage_remote_inputs(
     run_id: &str,
     direct: bool,
 ) -> Result<StagePlan> {
-    let root = &cfg.remote_staging_root;
+    let mut staging_root = cfg.remote_staging_root.clone();
     let via = opts.via;
-    let remote_job_rel = format!("{root}/{job_id}");
+    let mut remote_job_rel = format!("{staging_root}/{job_id}");
     let shared_name = shared_name_from_arg(opts.shared_dir.as_deref());
 
     let mut remote_in_rel = format!("{remote_job_rel}/in");
@@ -1530,6 +1531,12 @@ pub(super) async fn stage_remote_inputs(
             {
                 if let Some(v) = doc.get("in_rel").and_then(serde_json::Value::as_str) {
                     remote_in_rel = v.to_owned();
+                    if let Some((worker_root, _)) = v.split_once('/')
+                        && !worker_root.is_empty()
+                    {
+                        staging_root = worker_root.to_owned();
+                        remote_job_rel = format!("{staging_root}/{job_id}");
+                    }
                 }
                 if let Some(v) = doc.get("out_subdir").and_then(serde_json::Value::as_str) {
                     out_subdir = v.to_owned();
@@ -1549,17 +1556,17 @@ pub(super) async fn stage_remote_inputs(
         let mkdir_cmd = if worker.os.eq_ignore_ascii_case("windows") {
             let shared_part = if opts.shared_dir.is_some() {
                 format!(
-                    r#" & (if not exist "%USERPROFILE%\{root}\_shared" mkdir "%USERPROFILE%\{root}\_shared")"#
+                    r#" & (if not exist "%USERPROFILE%\{staging_root}\_shared" mkdir "%USERPROFILE%\{staging_root}\_shared")"#
                 )
             } else {
                 String::new()
             };
             format!(
-                r#"(if not exist "%USERPROFILE%\{root}\{job_id}\in" mkdir "%USERPROFILE%\{root}\{job_id}\in") & (if not exist "%USERPROFILE%\{root}\{job_id}\runs\{run_id}\out" mkdir "%USERPROFILE%\{root}\{job_id}\runs\{run_id}\out"){shared_part} && echo __MKDIR_OK__"#
+                r#"(if not exist "%USERPROFILE%\{staging_root}\{job_id}\in" mkdir "%USERPROFILE%\{staging_root}\{job_id}\in") & (if not exist "%USERPROFILE%\{staging_root}\{job_id}\runs\{run_id}\out" mkdir "%USERPROFILE%\{staging_root}\{job_id}\runs\{run_id}\out"){shared_part} && echo __MKDIR_OK__"#
             )
         } else {
             let shared_part = if opts.shared_dir.is_some() {
-                format!(" ~/{root}/_shared")
+                format!(" ~/{staging_root}/_shared")
             } else {
                 String::new()
             };
@@ -1593,7 +1600,7 @@ pub(super) async fn stage_remote_inputs(
                 (p, n)
             }
         };
-        let target_rel = format!("{root}/_shared/{name_s}");
+        let target_rel = format!("{staging_root}/_shared/{name_s}");
         crate::transport::sync_push(
             worker,
             &local_s,
@@ -1646,6 +1653,7 @@ pub(super) async fn stage_remote_inputs(
         crate::transport::send_files(worker, &canonical_files, &remote_in_rel, via).await?;
     }
     Ok(StagePlan {
+        staging_root,
         out_subdir,
         staged_in_rel,
     })
@@ -1665,8 +1673,6 @@ async fn run_remote_task(
 ) -> Result<RunReport> {
     let started = Instant::now();
     let via = opts.via;
-    let root = &cfg.remote_staging_root;
-    let remote_job_rel = format!("{root}/{job_id}");
 
     let _stage_lock = if !skip_inputs && !skip_job_lock {
         Some(LocalJobStageLock::acquire(&worker.name, job_id, opts.wait_secs).await?)
@@ -1679,6 +1685,11 @@ async fn run_remote_task(
     } else {
         None
     };
+    let root = stage_plan
+        .as_ref()
+        .map(|p| p.staging_root.as_str())
+        .unwrap_or(&cfg.remote_staging_root);
+    let remote_job_rel = format!("{root}/{job_id}");
     let effective_out_subdir = out_subdir
         .map(str::to_owned)
         .or_else(|| stage_plan.as_ref().map(|p| p.out_subdir.clone()))
