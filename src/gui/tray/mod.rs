@@ -135,7 +135,7 @@ impl Desktop {
         while let Some(action) = tray.next() {
             match action {
                 Action::Open => open = true,
-                Action::Set(enabled) => self.pool.set_from_tray(ctx, enabled),
+                Action::Set(enabled) => self.pool.set_enabled(ctx, enabled),
                 Action::Quit => self.quit = true,
             }
         }

@@ -6,7 +6,7 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 
 ## Features
 
-- **Desktop Monitor (`rl` / `render-link` / `rl gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, local **Compute pool** participation toggle, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, and videos.
+- **Desktop Monitor (`rl` / `render-link` / `rl gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, per-computer participation switches, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, and videos.
 - **System tray (`rl tray`):** start with just the tray icon. Its menu shows whether this computer is accepting or finishing work. Choose **Open Render Link**, **Join compute pool** or **Leave compute pool**, or **Quit Render Link**. On Windows, right-click for the menu or double-click to open the monitor.
 - **Agent-Friendly CLI (`rl` / `render-link`):**
   - `rl status [--json]` — machines, RAM, GPU/VRAM, load-guard state, locks, shared mount, active jobs.
@@ -49,6 +49,10 @@ The first survey establishes a quiet baseline. Render Link checks configured pee
 ## Desktop and tray
 
 The monitor opens on **Connections**. Search the sidebar for a computer, or select it on the graph. The details panel shows the selected computer’s memory, GPU and current jobs. Use the panel buttons in the header to make more room for the graph or timeline. Narrow windows collapse the sidebar to icons and show details below the graph. Link times measure guard requests, including address lookup. A missing response means guard data is unavailable.
+
+Use the switch on a computer’s card to let it accept pool jobs or take it out of the pool. Switching off lets running work finish and blocks queued and new jobs. The guard and Computer Link stay available so you can switch the computer back on. The header and tray switches control this computer only.
+
+Remote switches appear when a configured computer’s guard reports its participation setting. They use Computer Link SSH access to run `rl participation on` or `off` from the remote account’s `.local/bin` directory. The monitor checks the setting again through the guard after each change.
 
 - **Frames** groups numbered image files by job, output folder, prefix, and extension. Select a frame or follow the newest file. Gaps indicate numbers absent from the scan. The monitor indexes up to 512 recent outputs on this computer, including retrieved remote results.
 - **Timeline** compares queue and execution intervals across computers. Select a job to open its details. Records without enough timing data remain available in **Jobs**, alongside logs, cancellation controls, and the output browser.

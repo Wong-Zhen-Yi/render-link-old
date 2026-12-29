@@ -1,5 +1,5 @@
 //! Standalone desktop window for Render Link: live compute-pool jobs,
-//! cross-machine load-guard status, local participation toggle, detected heavy
+//! cross-machine load-guard status, per-computer participation toggles, detected heavy
 //! processes, and rendered-object browser.
 
 mod pool_control;

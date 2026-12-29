@@ -67,7 +67,15 @@ impl PoolControl {
         super::tray::MenuState::new(self.status.as_ref(), self.saving, self.error.is_some())
     }
 
-    pub(super) fn set_from_tray(&mut self, ctx: &egui::Context, enabled: bool) {
+    pub(super) fn enabled(&self) -> Option<bool> {
+        self.status.as_ref().map(|s| s.enabled)
+    }
+
+    pub(super) fn saving(&self) -> bool {
+        self.saving
+    }
+
+    pub(super) fn set_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
         if !self.saving && self.status.as_ref().is_some_and(|s| s.enabled != enabled) {
             self.start(ctx, Action::Set(enabled));
         }
@@ -89,7 +97,7 @@ impl PoolControl {
 
 fn controls(ui: &mut Ui, status: &Status, saving: bool, transferring: bool) -> Option<Action> {
     let mut enabled = status.enabled;
-    let switch = widgets::switch(&mut enabled, "Compute pool");
+    let switch = widgets::switch(&mut enabled, "This computer");
     let changed = ui.add_enabled(!saving, switch)
         .on_hover_text("Run background jobs here. Switching off lets current jobs finish and blocks queued and new jobs. Hosting stays unchanged.")
         .changed();

@@ -514,37 +514,8 @@ pub fn switch<'a>(on: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
         }
         response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *on, label));
         let track = Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(28.0, 16.0));
-        let track_fill = if !enabled {
-            theme::LINE_STRONG
-        } else if *on {
-            if response.hovered() {
-                theme::ACCENT_HOVER
-            } else {
-                theme::ACCENT
-            }
-        } else if response.hovered() {
-            theme::FAINT
-        } else {
-            theme::CONTROL_BORDER
-        };
-        let painter = ui.painter();
-        painter.rect_filled(track, CornerRadius::same(8), track_fill);
-        if enabled && response.has_focus() {
-            painter.rect_stroke(
-                track.expand(1.5),
-                CornerRadius::same(9),
-                Stroke::new(2.0, theme::ACCENT),
-                StrokeKind::Outside,
-            );
-        }
-        let knob = if *on {
-            track.right() - 8.0
-        } else {
-            track.left() + 8.0
-        };
-        let knob_color = if enabled { theme::TEXT } else { theme::MUTED };
-        painter.circle_filled(pos2(knob, track.center().y), 6.0, knob_color);
-        painter.text(
+        paint_switch(ui, &response, track, *on, enabled);
+        ui.painter().text(
             pos2(track.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -562,6 +533,65 @@ pub fn switch<'a>(on: &'a mut bool, label: &'a str) -> impl egui::Widget + 'a {
         } else {
             response
         }
+    }
+}
+
+fn paint_switch(ui: &Ui, response: &egui::Response, track: Rect, on: bool, enabled: bool) {
+    let track_fill = if !enabled {
+        theme::LINE_STRONG
+    } else if on {
+        if response.hovered() {
+            theme::ACCENT_HOVER
+        } else {
+            theme::ACCENT
+        }
+    } else if response.hovered() {
+        theme::FAINT
+    } else {
+        theme::CONTROL_BORDER
+    };
+    let painter = ui.painter();
+    painter.rect_filled(track, CornerRadius::same(8), track_fill);
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            track.expand(1.5),
+            CornerRadius::same(9),
+            Stroke::new(2.0, theme::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
+    let knob = if on {
+        track.right() - 8.0
+    } else {
+        track.left() + 8.0
+    };
+    let knob_color = if enabled { theme::TEXT } else { theme::MUTED };
+    painter.circle_filled(pos2(knob, track.center().y), 6.0, knob_color);
+}
+
+/// A label-free switch for a computer card, with a larger pointer target.
+pub fn card_switch(ui: &mut Ui, rect: Rect, name: &str, on: bool, enabled: bool) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.scope_id().with(("participation", name)), sense);
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            Role::CheckBox,
+            enabled,
+            on,
+            format!("Compute pool on {name}"),
+        )
+    });
+    let track = Rect::from_center_size(rect.center(), vec2(28.0, 16.0));
+    paint_switch(ui, &response, track, on, enabled);
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
     }
 }
 

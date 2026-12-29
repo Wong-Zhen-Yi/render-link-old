@@ -14,7 +14,7 @@ struct State {
     generation: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Status {
     pub enabled: bool,
     pub finishing: bool,
@@ -87,6 +87,71 @@ pub(super) fn check(expected: u64) -> Result<()> {
 
 pub fn set(enabled: bool) -> Result<()> {
     set_in(&root()?, enabled)
+}
+
+// Use the configured SSH transport even when the target is out of the pool.
+// The guard is read-only, and a queued job couldn't turn its own worker back on.
+fn remote_command(
+    cfg: &super::PoolConfig,
+    device: &str,
+    enabled: bool,
+) -> Result<tokio::process::Command> {
+    let worker = cfg
+        .workers
+        .iter()
+        .find(|w| {
+            w.device.eq_ignore_ascii_case(device)
+                && w.enabled
+                && !cfg.is_excluded(&w.name)
+                && !cfg.is_excluded(device)
+        })
+        .context("Computer is no longer an enabled pool worker")?;
+    ensure!(
+        !device.is_empty()
+            && !device.starts_with('-')
+            && !device.eq_ignore_ascii_case(&crate::util::local_hostname()),
+        "Invalid remote computer"
+    );
+    let via = crate::util::Route::from_arg(&cfg.default_via)?;
+    let state = if enabled { "on" } else { "off" };
+    let (shell, exe) = if worker.os.eq_ignore_ascii_case("windows") {
+        ("cmd", r#""%USERPROFILE%\.local\bin\rl.exe""#)
+    } else {
+        ("sh", r#""$HOME/.local/bin/rl""#)
+    };
+    let mut cmd = tokio::process::Command::new(super::current_exe_or_cl());
+    super::hide_window(&mut cmd);
+    cmd.args([
+        "run",
+        "--via",
+        via.as_arg(),
+        "--shell",
+        shell,
+        &worker.device,
+    ])
+    .arg(format!("{exe} participation {state}"))
+    .stdin(std::process::Stdio::null());
+    Ok(cmd)
+}
+
+pub(crate) async fn set_remote(device: &str, enabled: bool) -> Result<Status> {
+    let mut cmd = remote_command(&super::PoolConfig::load()?, device, enabled)?;
+    let output = super::run_command_output(&mut cmd, Some(std::time::Duration::from_secs(15)))
+        .await
+        .context("Could not run Computer Link")?;
+    ensure!(
+        output.status.success(),
+        "Computer Link failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let status: Status =
+        serde_json::from_slice(&output.stdout).context("Unexpected response from Render Link")?;
+    ensure!(
+        status.enabled == enabled,
+        "Computer reported a different pool setting"
+    );
+    Ok(status)
 }
 
 fn set_in(dir: &Path, enabled: bool) -> Result<()> {
@@ -238,6 +303,54 @@ pub fn status() -> Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_switch_uses_configured_device_shell_and_route() -> Result<()> {
+        let mut cfg: crate::pool::PoolConfig = serde_json::from_value(serde_json::json!({
+            "default_via": "lan",
+            "workers": [{"name":"studio", "device":"Test-Worker", "os":"windows"}]
+        }))?;
+        let args = |cmd: tokio::process::Command| {
+            cmd.as_std()
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(remote_command(&cfg, "test-worker", false)?),
+            [
+                "run",
+                "--via",
+                "lan",
+                "--shell",
+                "cmd",
+                "Test-Worker",
+                r#""%USERPROFILE%\.local\bin\rl.exe" participation off"#
+            ]
+        );
+        for os in ["linux", "macos"] {
+            cfg.workers[0].os = os.into();
+            assert_eq!(
+                args(remote_command(&cfg, "test-worker", true)?),
+                [
+                    "run",
+                    "--via",
+                    "lan",
+                    "--shell",
+                    "sh",
+                    "Test-Worker",
+                    r#""$HOME/.local/bin/rl" participation on"#
+                ]
+            );
+        }
+        assert!(remote_command(&cfg, "studio", true).is_err());
+        cfg.excluded.push("studio".into());
+        assert!(remote_command(&cfg, "test-worker", true).is_err());
+        cfg.excluded.clear();
+        cfg.workers[0].enabled = false;
+        assert!(remote_command(&cfg, "test-worker", true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn upgrading_a_legacy_worker_backs_it_up_and_preserves_off() -> Result<()> {

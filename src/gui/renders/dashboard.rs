@@ -1,5 +1,7 @@
 //! Desktop navigation, preferences and live guard topology.
 use super::*;
+use crate::gui::pool_control::PoolControl;
+use crate::pool::participation;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,6 +68,11 @@ pub(super) struct Peer {
     pub(super) alias: String,
     pub(super) os: String,
     pub(super) response: Option<Duration>,
+}
+
+pub(super) struct RemoteSwitch {
+    enabled: bool,
+    task: BgTask<anyhow::Result<participation::Status>>,
 }
 
 impl RendersView {
@@ -200,7 +207,52 @@ impl RendersView {
         routes
     }
 
-    fn connection_map(&mut self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
+    pub(super) fn poll_switches(&mut self) {
+        self.switches.retain(|name, switch| {
+            let result = match switch.task.poll_state() {
+                PollState::Pending => return true,
+                PollState::Ready(result) => result,
+                PollState::Closed => Err(anyhow::anyhow!("Connection interrupted")),
+            };
+            // Discard any survey started before the change. Keep the switch
+            // disabled until a fresh guard reading confirms the CLI response.
+            self.fast_job.clear();
+            self.asked_fast = None;
+            match result {
+                Err(err) => {
+                    self.switch_errors.insert(name.clone(), format!("Could not confirm pool change on {name}. {err:#}"));
+                    false
+                }
+                Ok(status) => {
+                    if status.worker_update_required {
+                        self.switch_errors.insert(name.clone(), format!("Update the worker on {name}. The older worker can still accept jobs."));
+                    }
+                    true
+                }
+            }
+        });
+    }
+
+    pub(super) fn confirm_switches(&mut self) {
+        self.switches.retain(|name, switch| {
+            if switch.task.is_running() {
+                return true;
+            }
+            if self.guards.get(name).and_then(|s| s.pool_enabled) != Some(switch.enabled) {
+                self.switch_errors.insert(name.clone(), format!("The guard on {name} did not confirm the new pool setting. Refresh to check it."));
+            }
+            false
+        });
+    }
+
+    fn connection_map(
+        &mut self,
+        ui: &mut Ui,
+        local: &str,
+        active: &[&PoolJobItem],
+        pool: &PoolControl,
+    ) -> Option<(String, bool)> {
+        let mut change = None;
         const HEIGHT: f32 = 198.0;
         const GAP: f32 = 16.0;
         let rows = self.peers.len().max(1) as f32;
@@ -322,7 +374,40 @@ impl RendersView {
             }
             let body = rect.shrink(15.0);
             let os = snap.map_or(os, |s| s.os.as_str());
-            paint_machine_header(&painter, body, name, os, name == local, color);
+            let is_local = name == local;
+            let enabled = if is_local {
+                pool.enabled()
+            } else {
+                snap.and_then(|s| s.pool_enabled)
+            };
+            let saving = if is_local {
+                pool.saving()
+            } else {
+                self.switches.contains_key(name)
+            };
+            let mut header = body;
+            if let Some(enabled) = enabled {
+                let control =
+                    Rect::from_center_size(body.right_top() + vec2(-14.0, 19.0), vec2(40.0, 32.0));
+                header.max.x = control.left() - 4.0;
+                let hint = if saving {
+                    format!("Updating compute pool on {name}…")
+                } else if enabled {
+                    format!(
+                        "Turn off compute pool on {name}. Running jobs finish. Queued and new jobs are blocked."
+                    )
+                } else {
+                    format!("Turn on compute pool on {name} to accept jobs.")
+                };
+                if widgets::card_switch(ui, control, name, enabled, !saving)
+                    .on_hover_text(hint)
+                    .clicked()
+                    && !saving
+                {
+                    change = Some((name.to_owned(), !enabled));
+                }
+            }
+            paint_machine_header(&painter, header, name, os, is_local, color);
             let status = body.left_top() + vec2(5.0, 58.0);
             painter.circle_filled(status, 7.0, status_color.gamma_multiply(0.15));
             painter.circle_filled(status, 3.5, status_color);
@@ -330,9 +415,13 @@ impl RendersView {
                 &painter,
                 status + vec2(12.0, 0.0),
                 Align2::LEFT_CENTER,
-                &summary,
+                if saving {
+                    "Updating compute pool…"
+                } else {
+                    &summary
+                },
                 theme::semibold(12.0),
-                status_color,
+                if saving { theme::MUTED } else { status_color },
                 body.width() - 17.0,
             );
             if let Some(s) = snap {
@@ -361,9 +450,17 @@ impl RendersView {
                 }
             });
         }
+        change
     }
 
-    pub(super) fn connections(&mut self, ui: &mut Ui, local: &str, active: &[&PoolJobItem]) {
+    pub(super) fn connections(
+        &mut self,
+        ui: &mut Ui,
+        local: &str,
+        active: &[&PoolJobItem],
+        pool: &mut PoolControl,
+        rt: &tokio::runtime::Handle,
+    ) {
         if self.heard_fast.is_none() {
             empty_note(ui, "Checking pool computers…");
             return;
@@ -391,7 +488,25 @@ impl RendersView {
             ui.colored_label(theme::GREEN, join.message());
         }
         ui.add_space(4.0);
-        self.connection_map(ui, local, active);
+        if let Some((name, enabled)) = self.connection_map(ui, local, active, pool) {
+            if name == local {
+                pool.set_enabled(ui.ctx(), enabled);
+            } else {
+                self.switch_errors.remove(&name);
+                let device = name.clone();
+                let task = BgTask::spawn(rt, ui.ctx(), async move {
+                    participation::set_remote(&device, enabled).await
+                });
+                self.switches.insert(name, RemoteSwitch { enabled, task });
+            }
+        }
+        self.switch_errors.retain(|_, error| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(theme::AMBER, error.as_str());
+                !ui.small_button("Dismiss").clicked()
+            })
+            .inner
+        });
         ui.add_space(8.0);
         if self.workspace.inspector {
             return;
@@ -520,10 +635,14 @@ fn paint_machine_header(
     } else {
         Icon::Monitor
     };
-    let tile = Rect::from_min_size(body.min, vec2(38.0, 38.0));
-    p.rect_filled(tile, 9, color.gamma_multiply(0.13));
-    widgets::paint_icon(p, tile.shrink(5.0), icon, color);
-    let title = tile.right_top() + vec2(11.0, 0.0);
+    let title = if body.width() < 188.0 {
+        body.min
+    } else {
+        let tile = Rect::from_min_size(body.min, vec2(38.0, 38.0));
+        p.rect_filled(tile, 9, color.gamma_multiply(0.13));
+        widgets::paint_icon(p, tile.shrink(5.0), icon, color);
+        tile.right_top() + vec2(11.0, 0.0)
+    };
     let width = body.right() - title.x;
     widgets::text(
         p,
@@ -731,6 +850,70 @@ pub(super) fn machine_color(peers: &[Peer], target: &str, local: &str) -> Color3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_switch_only_controls_the_clicked_reporting_peer() {
+        let ctx = egui::Context::default();
+        let mut view = RendersView::default();
+        view.peers.push(Peer {
+            device: "worker".into(),
+            alias: "studio".into(),
+            os: "windows".into(),
+            response: None,
+        });
+        view.selected_node = Some("local".into());
+        view.guards
+            .insert("worker".into(), super::super::tests::sample_guard("worker"));
+        let pool = PoolControl::default();
+        let click = |view: &mut RendersView, pos| {
+            let mut change = None;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(708.0, 300.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        change = view.connection_map(ui, "local", &[], &pool);
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            change
+        };
+        let switch = pos2(663.0, 50.0);
+        assert_eq!(click(&mut view, switch), Some(("worker".into(), false)));
+        assert_eq!(view.selected_node.as_deref(), Some("local"));
+        view.switches.insert(
+            "worker".into(),
+            RemoteSwitch {
+                enabled: false,
+                task: BgTask::default(),
+            },
+        );
+        assert_eq!(click(&mut view, switch), None);
+        view.guards.get_mut("worker").unwrap().pool_enabled = Some(false);
+        view.confirm_switches();
+        assert!(view.switch_errors.is_empty());
+        assert_eq!(click(&mut view, switch), Some(("worker".into(), true)));
+        assert_eq!(click(&mut view, pos2(500.0, 150.0)), None);
+        assert_eq!(view.selected_node.as_deref(), Some("worker"));
+        view.guards.clear();
+        assert_eq!(click(&mut view, switch), None);
+    }
 
     #[test]
     fn only_live_cross_machine_jobs_draw_arrows() {

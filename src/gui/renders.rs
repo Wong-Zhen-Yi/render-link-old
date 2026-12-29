@@ -312,6 +312,9 @@ pub(super) struct RendersView {
     asked_remote: Option<Instant>,
     remote_loaded: bool,
     remote_error: Option<String>,
+    switches: HashMap<String, dashboard::RemoteSwitch>,
+    switch_errors: HashMap<String, String>,
+    local_enabled: Option<bool>,
     last_live_signature: Vec<String>,
     filter: Filter,
     open_jobs: HashSet<String>,
@@ -358,6 +361,9 @@ impl Default for RendersView {
             asked_remote: None,
             remote_loaded: false,
             remote_error: None,
+            switches: HashMap::new(),
+            switch_errors: HashMap::new(),
+            local_enabled: None,
             last_live_signature: Vec::new(),
             filter: Filter::All,
             open_jobs: HashSet::new(),
@@ -396,6 +402,7 @@ impl Gui {
                 self.renders.heard_fast.is_some() && new_sig != self.renders.last_live_signature;
             self.renders.last_live_signature = new_sig;
             self.renders.guards = snap.guards;
+            self.renders.confirm_switches();
             self.renders.local_jobs = snap.local_jobs;
             self.renders.peers = snap.peers;
             self.renders.latest_join = snap.latest_join;
@@ -481,6 +488,19 @@ impl Gui {
                         Some((format!("Could not cancel {run_id}: {e}"), true));
                 }
             }
+        }
+
+        self.renders.poll_switches();
+        // The tray and header check local participation more often than the map.
+        if let Some(enabled) = self.desktop.borrow().pool.enabled()
+            && self
+                .renders
+                .local_enabled
+                .replace(enabled)
+                .is_some_and(|old| old != enabled)
+        {
+            self.renders.fast_job.clear();
+            self.renders.asked_fast = None;
         }
 
         let should_fetch_remote = !self.renders.remote_job.is_running()
@@ -806,7 +826,13 @@ impl Gui {
             .show(ui, |ui| {
                 match self.renders.page {
                     Page::Connections => {
-                        self.renders.connections(ui, &local_name, &active_jobs);
+                        self.renders.connections(
+                            ui,
+                            &local_name,
+                            &active_jobs,
+                            &mut self.desktop.borrow_mut().pool,
+                            self.rt.handle(),
+                        );
                         let node = self.renders.selected_node.as_deref().unwrap_or(&local_name);
                         let jobs: Vec<_> = pool_jobs
                             .iter()
