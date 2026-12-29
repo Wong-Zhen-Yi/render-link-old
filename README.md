@@ -6,16 +6,17 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
 
 ## Features
 
-- **Desktop Monitor (`rl` / `render-link` / `rl gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, per-computer participation switches, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, and videos.
+- **Desktop Monitor (`rl` / `render-link` / `rl gui`):** standalone `eframe`/`egui` app showing pool-wide load-guard status, active/queued/recent jobs with live logs and cancel controls, per-computer participation switches, detected non-pool heavy processes, and a bounded-memory browser for rendered images, 3D models, videos, and audio.
 - **System tray (`rl tray`):** start with just the tray icon. Its menu shows whether this computer is accepting or finishing work. Choose **Open Render Link**, **Join compute pool** or **Leave compute pool**, or **Quit Render Link**. On Windows, right-click for the menu or double-click to open the monitor.
 - **Agent-Friendly CLI (`rl` / `render-link`):**
   - `rl status [--json]` — machines, RAM, GPU/VRAM, load-guard state, locks, shared mount, active jobs.
+  - `rl workloads [--json]` — job kinds, examples and initial RAM and VRAM estimates.
   - `rl run` / `rl submit` / `rl wait <run_id> --json` / `rl jobs --json` / `rl logs <run_id>` / `rl cancel <run_id>` / `rl watch --json` / `rl config` / `rl participation [on|off]`.
   - `rl map` / `rl pipeline` — parallel work-stealing fan-out and DAG pipelines.
   - `render-link pool <subcommand>` also remains supported as a backwards-compatible alias.
   - Lock-lane scheduling (`auto`, `cpu`, `gpu`, `none`), RAM/VRAM reservations (`--reserve-ram-mib`, `--reserve-vram-mib`, `--whole-gpu`), per-job memory limits (`systemd-run` `MemoryMax` on Linux, Job Object limits on Windows), and single-machine Blender delegation.
 - **Standalone Load Guard (`render-link guard`):** background RAM/VRAM monitor that holds new jobs and pauses/resumes pool-started jobs under memory pressure, serving read-only snapshots on `GET /guard` (default port `47825`).
-- **Coding-Agent MCP Server (`render-link mcp`):** JSON-RPC 2.0 stdio server exposing `pool_status`, `pool_joins`, `pool_watch`, `pool_run`, `pool_submit`, `pool_jobs`, `pool_logs`, `pool_wait`, `pool_cancel`, `pool_map`, and `pool_pipeline`.
+- **Coding-Agent MCP Server (`render-link mcp`):** JSON-RPC 2.0 stdio server exposing `pool_status`, `pool_workloads`, `pool_joins`, `pool_watch`, `pool_run`, `pool_submit`, `pool_jobs`, `pool_logs`, `pool_wait`, `pool_cancel`, `pool_map`, and `pool_pipeline`.
 - **Worker Scripts (`scripts/render-offload/`):** cross-platform Python worker (`render-worker.py`) and `render-offload` CLI wrapper.
 
 ## Terminal quick start
@@ -35,6 +36,14 @@ rl history preview
 `rl run` returns the program's exit code. `rl submit` returns a run ID for `rl logs`, `rl wait` and `rl cancel`. The original `rl run --target local -- ffmpeg -version` and `rl submit -- COMMAND` forms still work. Render Link passes an executable and arguments to the worker. For shell syntax, invoke a shell explicitly, for example `rl run local sh -c 'echo hello'` on Unix.
 
 Use `rl devices --json` for the pool inventory and `rl status` for detailed resource readings. `rl health [--port PORT]` checks the local installation and queries the local and enabled peer guards. `rl config --check` validates the configuration without saving changes. `rl history [QUERY]` searches the latest 100 locally recorded jobs without contacting workers. Use `rl jobs` for a live pool-wide list. Each command also accepts `--json`.
+
+## Choosing and queuing workloads
+
+Use `rl workloads` to choose a profile for `run`, `submit`, or `map`. Pass `--kind` for scripts whose executable hides what they do. Add `--dry-run` to inspect planned resources before launching. See the [Alpha Inferium guide](docs/alpha-inferium.md) for Bob, rigging, Unreal, voice and audio jobs and a [runnable check pipeline](examples/alpha-inferium-checks.json).
+
+Pin a batch with `rl map --target local` or `--target WORKER` when only one computer has the project or model. A specific target overrides `--split`, including in pipeline tasks. Each chunk needs its own output names. Use `--target auto --split` only when the inputs and tools work on all participating machines.
+
+Set `--wait` for queueing and `--timeout` for execution, both in seconds. A waiting job that cannot fit yields to eligible jobs. A command that keeps running can occupy its slot until it finishes, times out or is canceled. Update the CLI and the [worker script](scripts/render-offload/README.md) on participating computers to use the queue changes.
 
 ## Pool join notifications
 

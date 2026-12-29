@@ -494,6 +494,10 @@ def has_older_lane_waiter(
             continue
 
         # Check whether the older queued job can actually use this specific lock slot.
+        if fifo_lane == "heavy" and q.get("whole_gpu") and HEAVY_SLOT1_PATH != LOCK_PATH:
+            other = HEAVY_SLOT1_PATH if lock_name == LOCK_PATH.name else LOCK_PATH
+            if probe_lock_busy(other):
+                continue
         q_slots = q.get("lane_slots")
         if isinstance(q_slots, list) and q_slots:
             if lock_name not in q_slots:
@@ -510,6 +514,24 @@ def has_older_lane_waiter(
     return False
 
 
+def try_lock(path: Path):
+    fh = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
 def acquire_any_lock(
     lock_paths: list[Path],
     wait_sec: int,
@@ -523,10 +545,13 @@ def acquire_any_lock(
     priority: int = 50,
     fifo_lane: str | None = None,
     slot_fits: dict[Path, object] | None = None,
+    paired_lock: Path | None = None,
+    deadline: float | None = None,
 ):
     for lp in lock_paths:
         lp.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0, wait_sec)
+    if deadline is None:
+        deadline = time.monotonic() + max(0, wait_sec)
     announced = False
     free_since: dict[Path, float] = {}
     refused_at: dict[Path, float] = {}
@@ -537,6 +562,9 @@ def acquire_any_lock(
             raise KeyboardInterrupt("Canceled while waiting for lock")
         now = time.monotonic()
         for lp in lock_paths:
+            if paired_lock and probe_lock_busy(paired_lock):
+                free_since.pop(lp, None)
+                continue
             if slot_fits and lp in slot_fits:
                 # The check starts nvidia-smi: only for a free slot, and not again for 2 s.
                 if probe_lock_busy(lp) or now - refused_at.get(lp, -SLOT_FITS_EVERY_S) < SLOT_FITS_EVERY_S:
@@ -545,7 +573,9 @@ def acquire_any_lock(
                     refused_at[lp] = now
                     continue
             if fifo_lane and run_id and queued_ms is not None:
-                if has_older_lane_waiter(fifo_lane, lp.name, run_id, priority, queued_ms):
+                if has_older_lane_waiter(fifo_lane, lp.name, run_id, priority, queued_ms) or (
+                    paired_lock and has_older_lane_waiter(fifo_lane, paired_lock.name, run_id, priority, queued_ms)
+                ):
                     if not probe_lock_busy(lp):
                         since = free_since.setdefault(lp, now)
                         if now - since < 3.0:
@@ -553,20 +583,21 @@ def acquire_any_lock(
                     else:
                         free_since.pop(lp, None)
                         continue
-            fh = lp.open("a+b")
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh = try_lock(lp)
+            if fh is None:
+                continue
+            if not paired_lock:
                 return fh, lp
-            except OSError:
-                fh.close()
+            # Another worker can take the companion between the probe and
+            # our claim. Never wait for it while holding the primary lane.
+            try:
+                other = try_lock(paired_lock)
+            except BaseException:
+                release_lock(fh)
+                raise
+            if other is not None:
+                return (fh, other), lp
+            release_lock(fh)
         if not announced and on_wait is not None:
             announced = True
             try:
@@ -582,6 +613,10 @@ def acquire_any_lock(
 
 
 def release_lock(fh) -> None:
+    if isinstance(fh, tuple):
+        for held in reversed(fh):
+            release_lock(held)
+        return
     try:
         if os.name == "nt":
             import msvcrt
@@ -729,7 +764,9 @@ def read_queued_jobs() -> list[dict]:
     return queued
 
 
-POOL_PARTICIPATION_VERSION = 1
+# Version 2 supports priority handoff and whole-GPU acquisition without
+# holding a partial set of locks. Older controllers also read this marker.
+POOL_PARTICIPATION_VERSION = 2
 
 
 def pool_generation() -> int | None:
@@ -934,6 +971,15 @@ def single_heavy_slot() -> bool:
     return sys.platform == "darwin" or bool(os.environ.get("ASSET_GALLERY_LOCK", "").strip())
 
 
+CPU_PROFILES = ("bob", "rig", "motion", "mesh", "audio", "unreal-build", "unreal-headless")
+GPU_PROFILES = ("voice", "llm", "blender")
+
+
+def command_name(cmd0: str | None) -> str:
+    # A controller and its worker can use different path separators.
+    return (cmd0 or "").replace("\\", "/").rsplit("/", 1)[-1].strip("\"'{}").lower()
+
+
 def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
     mode = str(spec.get("lock_mode") or "auto").lower()
     if mode == "none":
@@ -946,7 +992,12 @@ def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
         return HEAVY_SLOT1_PATH if mode in ("cpu", "light") else LOCK_PATH
     if mode in ("cpu", "light"):
         return CPU_LOCK_PATH
-    stem = Path(resolved_cmd0).stem.lower() if resolved_cmd0 else ""
+    kind = infer_job_kind(spec, resolved_cmd0)
+    if kind in CPU_PROFILES:
+        return CPU_LOCK_PATH
+    if kind in GPU_PROFILES:
+        return LOCK_PATH
+    stem = Path(command_name(resolved_cmd0)).stem
     if stem in ("bob", "magick", "ffmpeg", "ffprobe", "gltfpack", "gltf-transform", "g++", "gcc", "clang++"):
         return CPU_LOCK_PATH
     return LOCK_PATH
@@ -954,24 +1005,45 @@ def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
 
 def infer_job_kind(spec: dict, resolved_cmd0: str | None) -> str:
     explicit = str(spec.get("kind") or "").strip().lower()
-    if explicit in ("render", "encode", "build", "compute", "unreal", "bake", "test", "media"):
+    explicit = {"tts": "voice", "rigging": "rig"}.get(explicit, explicit)
+    if explicit in (*CPU_PROFILES, *GPU_PROFILES, "render", "encode", "build",
+                    "compute", "unreal", "bake", "test", "media"):
         return explicit
     argv = [str(a).lower() for a in (spec.get("argv") or [])]
-    shell_cmd = str(spec.get("shell_command") or "").lower()
-    if any(
-        tok in arg or arg.endswith(".uproject") or arg.endswith("/ue.sh") or arg == "ue.sh"
-        for arg in argv + ([shell_cmd] if shell_cmd else [])
-        for tok in ("unrealeditor", "unrealbuildtool", "runuat")
-    ):
-        return "unreal"
-    stem = Path(resolved_cmd0).stem.lower() if resolved_cmd0 else ""
-    if stem in ("blender", "bob", "magick", "node"):
+    argv.extend(str(spec.get("shell_command") or "").lower().split())
+    stem = command_name(resolved_cmd0 or (argv[0] if argv else None)).removesuffix(".exe").removesuffix(".cmd")
+    if stem.startswith("unrealbuildtool"):
+        return "unreal-build"
+    unreal = stem.startswith(("unrealeditor", "runuat"))
+    for i, arg in enumerate(argv):
+        name = command_name(arg)
+        if name.startswith("unrealbuildtool") or (name == "ue.sh" and argv[i + 1:i + 2] == ["build"]):
+            return "unreal-build"
+        if ("unrealeditor" in arg or "unrealbuildtool" in arg or "runuat" in arg
+                or name.endswith(".uproject") or name == "ue.sh"):
+            unreal = True
+    if unreal:
+        return "unreal-headless" if "-nullrhi" in argv else "unreal"
+    if stem == "bob":
+        return "bob"
+    if stem in ("gltfpack", "gltf-transform"):
+        return "mesh"
+    if stem == "llama-cli" or (stem == "ollama" and len(argv) > 1 and argv[1] == "run"):
+        return "llm"
+    if stem == "piper":
+        return "voice"
+    if stem in ("blender", "magick", "node"):
         return "render"
     if stem in ("ffmpeg", "ffprobe"):
         return "encode"
     if stem in ("cargo", "rustc", "g++", "gcc", "clang", "clang++", "cmake", "ninja", "msbuild"):
         return "build"
     return "compute"
+
+
+def queued_reservations(spec: dict) -> dict[str, int]:
+    # The guard supplies defaults for legacy clients. Keep explicit zero reservations.
+    return {key: int(spec[key]) for key in ("reserved_ram_mib", "reserved_vram_mib") if spec.get(key) is not None}
 
 
 class WindowsJobObject:
@@ -1327,8 +1399,9 @@ def cmd_prepare_stage(
 MAC_HEADROOM_MIB = 3072
 
 
-def mac_job_budget(spec: dict, min_free_mib: int, deadline: float, cancel_file: Path, generation: int | None = None) -> int:
-    """Wait for the requested working set plus interactive headroom, under the lane lock."""
+def mac_job_budget(spec: dict, min_free_mib: int, deadline: float, cancel_file: Path,
+                   generation: int | None = None, *, wait: bool = True) -> int | None:
+    """Check the working set plus desktop headroom. Only wait outside a lane."""
     reserve = max(0, int(spec.get("reserved_ram_mib", 2560)))
     needed = max(min_free_mib, reserve + MAC_HEADROOM_MIB)
     while True:
@@ -1343,6 +1416,8 @@ def mac_job_budget(spec: dict, min_free_mib: int, deadline: float, cancel_file: 
             return min(budget, int(spec.get("memory_limit_mib") or budget))
         if needed > total or time.monotonic() >= deadline:
             raise SystemExit(f"Insufficient macOS RAM: {free} MiB free, need {needed} MiB including desktop headroom")
+        if not wait:
+            return None
         time.sleep(min(2, max(0, deadline - time.monotonic())))
 
 
@@ -1473,6 +1548,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
         "priority": priority,
         "gpu_slots": req_gpu_slots,
         "whole_gpu": whole_gpu,
+        **queued_reservations(spec),
         "waiting_for_job_lock": True,
         "waiting_for_lane": False,
         "status": "queued",
@@ -1497,7 +1573,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     job_lock_path = job_dir / ".job.lock"
     job_lock_fh = None
     lane_lock_fh = None
-    extra_lane_lock_fh = None
     memory_limit_mib = spec.get("memory_limit_mib")
     job_obj = WindowsJobObject(memory_limit_mib=memory_limit_mib)
     lock_t0 = time.monotonic()
@@ -1557,42 +1632,51 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 per_slot_threads = str(max(2, (os.cpu_count() or 8) // len(slot_paths)))
                 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS"):
                     env.setdefault(var, per_slot_threads)
-        elif target_lock == LOCK_PATH:
-            gpu_slot_paths = [LOCK_PATH, HEAVY_SLOT1_PATH][:req_gpu_slots]
-            reserve_vram = int(spec.get("reserved_vram_mib", 3500))
-            asked = int(spec.get("gpu_slots", 1)) >= 2
+        elif target_lock is not None:
+            gpu_slot_paths = [target_lock]
+            slot_fits = None
+            if target_lock == LOCK_PATH and req_gpu_slots == 2:
+                gpu_slot_paths.append(HEAVY_SLOT1_PATH)
+                reserve_vram = int(spec.get("reserved_vram_mib", 3500))
+                asked = int(spec.get("gpu_slots", 1)) >= 2
+                slot_fits = {HEAVY_SLOT1_PATH: lambda: second_heavy_slot_fits(reserve_vram, asked, env)}
+            paired = HEAVY_SLOT1_PATH if whole_gpu and HEAVY_SLOT1_PATH != LOCK_PATH else None
             state["lane_slots"] = [lp.name for lp in gpu_slot_paths]
-            state["waiting_for_lane"] = True
-            write_json_atomic(state_file, state)
-            lane_lock_fh, acquired_lp = acquire_any_lock(
-                gpu_slot_paths,
-                wait_sec,
-                cancel_file=cancel_file,
-                on_wait=announce_wait,
-                generation=generation,
-                lane_label="heavy",
-                run_id=run_id,
-                queued_ms=queued_ms,
-                priority=priority,
-                fifo_lane="heavy",
-                slot_fits={HEAVY_SLOT1_PATH: lambda: second_heavy_slot_fits(reserve_vram, asked, env)},
-            )
-            lane = acquired_lp.stem
-            if whole_gpu and HEAVY_SLOT1_PATH != LOCK_PATH:
-                # Whole-GPU jobs (e.g. Unreal on Room-PC's 8 GB card) also claim
-                # heavy-1.lock so no Blender render can share the GPU alongside it.
-                extra_lane_lock_fh = acquire_lock(
-                    HEAVY_SLOT1_PATH,
+            if paired:
+                state["lane_slots"].append(paired.name)
+            while True:
+                state["waiting_for_lane"] = True
+                write_json_atomic(state_file, state)
+                lane_lock_fh, acquired_lp = acquire_any_lock(
+                    gpu_slot_paths,
                     wait_sec,
+                    deadline=lock_t0 + wait_sec if sys.platform == "darwin" else None,
                     cancel_file=cancel_file,
                     on_wait=announce_wait,
                     generation=generation,
+                    lane_label="heavy",
+                    run_id=run_id,
+                    queued_ms=queued_ms,
+                    priority=priority,
+                    fifo_lane="heavy",
+                    slot_fits=slot_fits,
+                    paired_lock=paired,
                 )
-        elif target_lock is not None:
-            state["lane_slots"] = [target_lock.name]
-            state["waiting_for_lane"] = True
-            write_json_atomic(state_file, state)
-            lane_lock_fh = acquire_lock(target_lock, wait_sec, cancel_file=cancel_file, on_wait=announce_wait, generation=generation)
+                lane = acquired_lp.stem
+                if sys.platform != "darwin":
+                    break
+                # Memory may have changed since our last check. Revalidate
+                # with the lane held, but release it before waiting for RAM.
+                memory_limit_mib = mac_job_budget(spec, min_free_mib, lock_t0 + wait_sec, cancel_file, generation, wait=False)
+                if memory_limit_mib is not None:
+                    break
+                release_lock(lane_lock_fh)
+                lane_lock_fh = None
+                state["waiting_for_lane"] = False
+                write_json_atomic(state_file, state)
+                mac_job_budget(spec, min_free_mib, lock_t0 + wait_sec, cancel_file, generation)
+        elif sys.platform == "darwin":
+            memory_limit_mib = mac_job_budget(spec, min_free_mib, lock_t0 + wait_sec, cancel_file, generation)
         state["waiting_for_lane"] = False
         require_pool(generation)
         lock_acquired = True
@@ -1603,8 +1687,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 f"[render-worker:{socket.gethostname()}] Acquired {lane} for `{job_label}` after {lock_wait_s:.1f}s\n",
             )
 
-        if sys.platform == "darwin":
-            memory_limit_mib = mac_job_budget(spec, min_free_mib, lock_t0 + wait_sec, cancel_file, generation)
         in_dir.mkdir(parents=True, exist_ok=True)
         staged_in_rel = spec.get("staged_in_rel")
         if staged_in_rel:
@@ -1617,7 +1699,9 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
         work_dir.mkdir(parents=True, exist_ok=True)
 
         if not use_shell:
-            resolved, auto_optix_script = inject_blender_gpu(resolved, env, work_dir, run_id)
+            # A CPU rig or motion pass may use Blender alongside a whole-GPU job.
+            if not (is_cpu_lane and kind in CPU_PROFILES):
+                resolved, auto_optix_script = inject_blender_gpu(resolved, env, work_dir, run_id)
             cmd_display = " ".join(resolved)
         else:
             cmd_display = str(resolved)
@@ -1748,6 +1832,8 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                             pass
                     except Exception:
                         pass
+                finally:
+                    proc.stdout.close()
 
             reader = threading.Thread(target=pump_output, daemon=True)
             reader.start()
@@ -1883,8 +1969,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
         active_file.unlink(missing_ok=True)
         cancel_file.unlink(missing_ok=True)
         job_obj.close()
-        if extra_lane_lock_fh is not None:
-            release_lock(extra_lane_lock_fh)
         if lane_lock_fh is not None:
             release_lock(lane_lock_fh)
         if job_lock_fh is not None:
@@ -1944,6 +2028,9 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
                     "job": job_label,
                     "owner": owner,
                     "kind": infer_job_kind(spec, (spec.get("argv") or [None])[0]),
+                    "priority": int(spec.get("priority", 50)),
+                    "whole_gpu": bool(spec.get("whole_gpu", False)),
+                    **queued_reservations(spec),
                     "status": "queued",
                     "worker_pid": proc.pid,
                     "pid": None,

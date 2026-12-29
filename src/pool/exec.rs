@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use super::guard::{self, JobResources, LocalLane, WaitingGuard, WaitingReservation};
+use super::workloads::{infer_kind, is_unreal_job};
 use super::{
     LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_for, hide_window, home_dir,
     local_memory_mib, participation,
@@ -81,7 +82,49 @@ pub struct RunOptions {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResourcePlan {
+    pub kind: String,
+    pub target: String,
+    pub lock: LockMode,
+    #[serde(flatten)]
+    pub resources: JobResources,
+}
+
+impl RunOptions {
+    // Resolve auto before sending the worker spec so the local scheduler,
+    // dry run and remote worker agree even across versions.
+    pub(super) fn effective_lock(&self, resources: &JobResources) -> LockMode {
+        match self.lock {
+            LockMode::None => LockMode::None,
+            _ if resources.whole_gpu => LockMode::Gpu,
+            LockMode::Auto if resources.reserve_vram_mib > 0 => LockMode::Gpu,
+            LockMode::Auto => LockMode::Cpu,
+            mode => mode,
+        }
+    }
+
+    fn plan(&self, remote: bool) -> ResourcePlan {
+        let resources = job_resources_for(
+            self,
+            if remote {
+                Some(32_768)
+            } else {
+                local_memory_mib().0
+            },
+        );
+        ResourcePlan {
+            kind: infer_kind(&self.command, self.kind.as_deref()),
+            target: self.target.clone(),
+            lock: self.effective_lock(&resources),
+            resources,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ResourcePlan>,
     pub target: String,
     pub job: String,
     pub run_id: String,
@@ -111,31 +154,9 @@ pub struct MapOptions {
     pub chunk_size: usize,
     pub split: bool,
     pub room_workers: usize,
-    pub gpu_slots: u8,
-    pub lock: LockMode,
-    pub via: Route,
-    pub job: Option<String>,
-    pub sync_in: Vec<PathBuf>,
-    pub files: Vec<PathBuf>,
-    pub excludes: Vec<String>,
-    pub sync_delete: bool,
-    pub checksum: bool,
-    pub out: Option<PathBuf>,
-    pub shared_dir: Option<String>,
-    pub cwd: Option<String>,
-    pub env: HashMap<String, String>,
-    pub kind: Option<String>,
-    pub py_env: Option<String>,
-    pub py_deps: Vec<String>,
     pub retries: u32,
     pub fail_fast: bool,
-    pub wait_secs: u64,
-    pub timeout_secs: Option<u64>,
-    pub local_min_free_mib: u64,
-    pub keep_remote: bool,
-    pub dry_run: bool,
-    pub capture_output: bool,
-    pub command: Vec<String>,
+    pub run: RunOptions,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +170,8 @@ pub struct ChunkFailure {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MapReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ResourcePlan>,
     pub ok: bool,
     pub job: String,
     pub total_items: usize,
@@ -427,25 +450,6 @@ impl Drop for ActiveJobGuard {
     }
 }
 
-pub(super) fn infer_kind(argv: &[String], explicit: Option<&str>) -> String {
-    if let Some(k) = explicit {
-        return k.to_owned();
-    }
-    let stem = argv
-        .first()
-        .and_then(|s| Path::new(s).file_stem())
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    match stem.as_str() {
-        "blender" | "bob" | "magick" => "render",
-        "ffmpeg" | "ffprobe" => "encode",
-        "cargo" | "rustc" | "gcc" | "g++" | "clang" | "clang++" | "cmake" | "ninja" | "npm"
-        | "pnpm" => "build",
-        _ => "compute",
-    }
-    .to_owned()
-}
-
 pub(super) fn bound_output(text: &str) -> (String, bool) {
     let bytes = text.as_bytes();
     if bytes.len() <= OUTPUT_HEAD_BYTES + OUTPUT_TAIL_BYTES {
@@ -621,6 +625,7 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
 
     if opts.dry_run {
         return Ok(RunReport {
+            plan: Some(opts.plan(chosen_worker.is_some())),
             target: chosen_worker
                 .as_ref()
                 .map(|w| w.name.clone())
@@ -649,19 +654,6 @@ pub async fn run_single(cfg: &PoolConfig, opts: RunOptions) -> Result<RunReport>
             .await
         }
     }
-}
-
-pub(super) fn is_unreal_job(kind: &str, argv: &[String]) -> bool {
-    kind.eq_ignore_ascii_case("unreal")
-        || argv.iter().any(|arg| {
-            let lower = arg.to_ascii_lowercase();
-            lower.contains("unrealeditor")
-                || lower.contains("unrealbuildtool")
-                || lower.contains("runuat")
-                || lower.ends_with(".uproject")
-                || lower.ends_with("/ue.sh")
-                || lower == "ue.sh"
-        })
 }
 
 pub const BLENDER_POOLING_DISABLED_MSG: &str = "Blender jobs cannot be pooled or fanned out across machines; \
@@ -795,6 +787,7 @@ pub(super) async fn admit_local_job(
     }
     let dir = guard::waiting_jobs_dir().context("missing pool waiting directory")?;
     let mut ticket = WaitingReservation {
+        retry_after_ms: 0,
         lane: lane.name().to_owned(),
         run_id: run_id.to_owned(),
         job: job_id.to_owned(),
@@ -812,6 +805,11 @@ pub(super) async fn admit_local_job(
             .unwrap_or(0),
     };
     let waiting = WaitingGuard::register(&ticket)?;
+    // A live supervisor can be waiting for more memory, a second slot, or
+    // even be suspended. Give it first use of a free slot, not a veto until
+    // its (possibly day-long) queue timeout. Every starter still needs the
+    // actual locks, admission gate and a fresh guard check.
+    let mut free_since = None;
 
     loop {
         let mut retry = Duration::from_millis(200);
@@ -819,8 +817,15 @@ pub(super) async fn admit_local_job(
         if cancel_file.is_some_and(Path::exists) {
             bail!("canceled while waiting for local load guard admission");
         }
-        if !ticket.has_predecessor(&dir)
-            && let Some(locks) = lane.try_acquire(&heavy, res)?
+        let locks = lane.try_acquire(&heavy, res)?;
+        let yield_turn = if locks.is_some() {
+            free_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(3)
+                && ticket.has_predecessor(&dir)
+        } else {
+            free_since = None;
+            false
+        };
+        if let Some(locks) = locks.filter(|_| !yield_turn)
             && let Some(_gate) = participation::try_admission_gate()?
         {
             participation::check(generation)?;
@@ -856,7 +861,11 @@ pub(super) async fn admit_local_job(
                 }
                 // A slot was free but the job does not fit yet. Each try reads
                 // every process, so don't take that from the job that is running.
-                Err(_) => retry = Duration::from_secs(1),
+                Err(_) => {
+                    retry = Duration::from_secs(1);
+                    ticket.retry_after_ms = guard::now_ms() + retry.as_millis() as u64;
+                    waiting.write(&ticket)?;
+                }
             }
         } else if Instant::now() >= deadline {
             return Err(QueueTimeoutError(format!(
@@ -967,14 +976,17 @@ fn required_tool(argv: &[String]) -> Option<&'static str> {
     .find(|tool| *tool == name)
 }
 
+fn is_local_target(target: &str) -> bool {
+    target.eq_ignore_ascii_case("local")
+        || target.eq_ignore_ascii_case("ubuntu") && cfg!(target_os = "linux")
+}
+
 pub(super) async fn pick_target_worker(
     cfg: &PoolConfig,
     opts: &RunOptions,
 ) -> Result<Option<WorkerConfig>> {
     let req = opts.target.trim();
-    if req.eq_ignore_ascii_case("local")
-        || req.eq_ignore_ascii_case("ubuntu") && cfg!(target_os = "linux")
-    {
+    if is_local_target(req) {
         participation::generation()?;
         return Ok(None);
     }
@@ -1020,9 +1032,7 @@ pub(super) async fn pick_target_worker(
         {
             continue;
         }
-        let remote_busy = if res.whole_gpu {
-            node.busy || node.queued_jobs > 0
-        } else if opts.lock == LockMode::Cpu {
+        let remote_busy = if opts.effective_lock(&res) == LockMode::Cpu {
             node.cpu_busy
         } else {
             node.busy || node.queued_jobs > 0
@@ -1096,6 +1106,24 @@ fn local_lane_busy(node: &super::NodeStatus, mode: LockMode, res: &JobResources)
         LocalLane::Unlocked => false,
         _ => node.busy,
     }
+}
+
+// Let both streams drain concurrently. If a descendant inherited a pipe,
+// stop waiting three seconds after the parent exits and keep what we read.
+pub(super) async fn read_job_log(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    mut exited: tokio::sync::watch::Receiver<()>,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    let incomplete = tokio::select! {
+        result = pipe.read_to_end(&mut bytes) => result.is_err(),
+        _ = async {
+            let _ = exited.changed().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => true,
+    };
+    (bytes, incomplete)
 }
 
 async fn run_local_task(
@@ -1181,6 +1209,7 @@ async fn run_local_task(
         .and_then(|p| missing_program_error(p, Path::new(&cwd)))
     {
         return Ok(RunReport {
+            plan: None,
             target: "local".to_owned(),
             job: job_id.to_owned(),
             run_id: run_id.to_owned(),
@@ -1249,22 +1278,15 @@ async fn run_local_task(
     );
 
     admission.started(&_guard);
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_reader = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = out_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
-        }
-        buf
-    });
-    let err_reader = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = err_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await;
-        }
-        buf
-    });
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(());
+    let out_reader = tokio::spawn(read_job_log(
+        child.stdout.take().expect("piped stdout"),
+        exit_rx.clone(),
+    ));
+    let err_reader = tokio::spawn(read_job_log(
+        child.stderr.take().expect("piped stderr"),
+        exit_rx,
+    ));
 
     let timeout_limit = opts.timeout_secs.filter(|&s| s > 0);
     let mut timed_out = false;
@@ -1296,8 +1318,16 @@ async fn run_local_task(
     } else {
         child.wait().await?.code().unwrap_or(1)
     };
-    let stdout_bytes = out_reader.await.unwrap_or_default();
-    let stderr_bytes = err_reader.await.unwrap_or_default();
+    // Descendants can inherit a pipe and keep it open after the command
+    // exits. Don't hold a worker slot while collecting the last log lines.
+    drop(_guard);
+    drop(admission);
+    drop(exit_tx);
+    let (stdout_bytes, out_incomplete) = out_reader.await?;
+    let (stderr_bytes, err_incomplete) = err_reader.await?;
+    if out_incomplete || err_incomplete {
+        log::warn!("Incomplete output from {job_id} after the command exited");
+    }
 
     let (stdout, stdout_truncated, stderr, stderr_truncated) = if opts.capture_output {
         let out_raw = String::from_utf8_lossy(&stdout_bytes);
@@ -1326,6 +1356,7 @@ async fn run_local_task(
         .map(|_| out_dir.to_string_lossy().into_owned());
 
     Ok(RunReport {
+        plan: None,
         target: "local".to_owned(),
         job: job_id.to_owned(),
         run_id: run_id.to_owned(),
@@ -1333,8 +1364,8 @@ async fn run_local_task(
         elapsed_s: round2(started.elapsed().as_secs_f64()),
         stdout,
         stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout_truncated: stdout_truncated || out_incomplete,
+        stderr_truncated: stderr_truncated || err_incomplete,
         error: timed_out.then(|| format!("job timed out after {}s", timeout_limit.unwrap_or(0))),
         out_dir: abs_out_dir,
         out_files,
@@ -1750,7 +1781,7 @@ async fn run_remote_task(
             "memory_limit_mib": res.memory_limit_mib,
             "managed_by_pool": true,
             "whole_gpu": res.whole_gpu,
-            "lock_mode": opts.lock.as_str(),
+            "lock_mode": opts.effective_lock(&res).as_str(),
             "gpu_slots": effective_gpu_slots,
             "py_env": opts.py_env,
             "py_deps": opts.py_deps,
@@ -1877,6 +1908,7 @@ async fn run_remote_task(
     }
 
     Ok(RunReport {
+        plan: None,
         target: worker.name.clone(),
         job: job_id.to_owned(),
         run_id: run_id.to_owned(),
@@ -1959,7 +1991,7 @@ async fn run_cl_remote_command(
             cmd.stderr(Stdio::piped());
             let mut child = cmd.spawn()?;
             let err_pipe = child.stderr.take();
-            let err_task = tokio::spawn(async move {
+            let mut err_task = tokio::spawn(async move {
                 let Some(pipe) = err_pipe else { return };
                 let mut reader = BufReader::new(pipe);
                 let mut line = String::new();
@@ -1977,14 +2009,45 @@ async fn run_cl_remote_command(
                 }
             });
             let status = child.wait().await?;
-            let _ = err_task.await;
+            if tokio::time::timeout(Duration::from_secs(3), &mut err_task)
+                .await
+                .is_err()
+            {
+                err_task.abort();
+                log::warn!("Computer Link exited with the error stream still open");
+            }
             Ok((status.code().unwrap_or(1), None, false, None, false))
         }
     }
 }
 
+// Restrict both probing and staging. An explicit map target must never
+// silently spill model inputs or project data to another worker.
+fn map_pool(cfg: &PoolConfig, target: &str, split: bool) -> Result<(PoolConfig, bool)> {
+    let target = target.trim();
+    let mut selected = cfg.clone();
+    let local = if target.eq_ignore_ascii_case("auto") {
+        split
+    } else if is_local_target(target) {
+        selected.workers.clear();
+        true
+    } else {
+        let worker = cfg
+            .find_worker(target)
+            .with_context(|| format!("unknown, disabled or excluded pool worker `{target}`"))?;
+        ensure!(
+            !cfg.is_excluded(&worker.name) && !cfg.is_excluded(&worker.device),
+            "target `{target}` is excluded in pool config"
+        );
+        selected.workers = vec![worker];
+        false
+    };
+    Ok((selected, local))
+}
+
 /// Dynamic work-stealing parallel fan-out across remote pool peer(s) and local machine.
-pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
+pub async fn run_map(cfg: &PoolConfig, map: MapOptions) -> Result<MapReport> {
+    let mut opts = map.run;
     ensure!(
         !opts.command.is_empty(),
         "supply a command template after `--`"
@@ -1993,13 +2056,13 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         !is_blender_job(opts.kind.as_deref(), &opts.command, &opts.files),
         "{BLENDER_POOLING_DISABLED_MSG}"
     );
-    ensure!(!opts.items.is_empty(), "map requires at least one item");
+    ensure!(!map.items.is_empty(), "map requires at least one item");
     if let Some(job) = &opts.job {
         validate_job_name(job)?;
     }
 
-    let chunk_size = opts.chunk_size.max(1);
-    let chunks: Vec<(usize, Vec<String>)> = opts
+    let chunk_size = map.chunk_size.max(1);
+    let chunks: Vec<(usize, Vec<String>)> = map
         .items
         .chunks(chunk_size)
         .enumerate()
@@ -2012,11 +2075,16 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         .unwrap_or_else(|| format!("map-{}", short_id()));
     let ephemeral = opts.job.is_none();
 
+    let (selected, allow_local) = map_pool(cfg, &opts.target, map.split)?;
+    let pinned_local = is_local_target(opts.target.trim());
+    let plan = opts.plan(!pinned_local);
+    opts.lock = plan.lock;
     if opts.dry_run {
         return Ok(MapReport {
+            plan: Some(plan),
             ok: true,
             job: job_id,
-            total_items: opts.items.len(),
+            total_items: map.items.len(),
             total_chunks,
             completed_by_node: HashMap::new(),
             failed_chunks: 0,
@@ -2026,12 +2094,14 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     }
 
     let started = Instant::now();
-    let status = gather_for(cfg, required_tool(&opts.command), opts.via).await;
+    let status = gather_for(&selected, required_tool(&opts.command), opts.via).await;
     let mut remote_workers: Vec<(WorkerConfig, usize)> = Vec::new();
     for node in &status.remotes {
-        if let Some(w) = cfg.eligible_worker(node) {
-            let slots = if matches!(opts.lock, LockMode::Cpu | LockMode::None) {
-                opts.room_workers.max(1).min(total_chunks)
+        if let Some(w) = selected.eligible_worker(node) {
+            let slots = if plan.resources.whole_gpu {
+                1
+            } else if matches!(opts.lock, LockMode::Cpu | LockMode::None) {
+                map.room_workers.max(1).min(total_chunks)
             } else {
                 (opts.gpu_slots.clamp(1, 2) as usize).min(total_chunks)
             };
@@ -2041,8 +2111,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
 
     let local_node = &status.local;
     let mut use_local =
-        local_node.pool_enabled && opts.split && (total_chunks > 1 || remote_workers.is_empty());
+        local_node.pool_enabled && allow_local && (total_chunks > 1 || remote_workers.is_empty());
     if use_local
+        && !pinned_local
         && let Some(free_mib) = local_node.ram_free_mib
         && free_mib < opts.local_min_free_mib
     {
@@ -2054,44 +2125,15 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     }
     ensure!(
         !remote_workers.is_empty() || use_local,
-        "no eligible workers online for `cl map`"
+        "no eligible workers online for `rl map`"
     );
 
     // Stage inputs ONCE on each participating remote worker before launching chunks.
-    let base_run_opts = RunOptions {
-        target: "auto".to_owned(),
-        via: opts.via,
-        job: Some(job_id.clone()),
-        sync_in: opts.sync_in.clone(),
-        files: opts.files.clone(),
-        excludes: opts.excludes.clone(),
-        sync_delete: opts.sync_delete,
-        checksum: opts.checksum,
-        out: opts.out.clone(),
-        shared_dir: opts.shared_dir.clone(),
-        cwd: opts.cwd.clone(),
-        env: opts.env.clone(),
-        lock: opts.lock,
-        gpu_slots: opts.gpu_slots,
-        kind: opts.kind.clone(),
-        py_env: opts.py_env.clone(),
-        py_deps: opts.py_deps.clone(),
-        wait_secs: opts.wait_secs,
-        timeout_secs: opts.timeout_secs,
-        local_min_free_mib: opts.local_min_free_mib,
-        reserve_ram_mib: None,
-        reserve_vram_mib: None,
-        memory_limit_mib: None,
-        priority: None,
-        owner: None,
-        whole_gpu: false,
-        keep_remote: true,
-        dry_run: false,
-        capture_output: opts.capture_output,
-        command: opts.command.clone(),
-    };
+    let keep_remote = opts.keep_remote;
+    opts.job = Some(job_id.clone());
+    opts.keep_remote = true;
     if use_local && !remote_workers.is_empty() {
-        let res = job_resources_for(&base_run_opts, local_node.ram_total_mib);
+        let res = job_resources_for(&opts, local_node.ram_total_mib);
         if local_lane_busy(local_node, opts.lock, &res) {
             eprintln!("[rl map] Local lane busy; remote peers will handle all chunks.");
             use_local = false;
@@ -2099,7 +2141,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     }
     let map_stage_id = format!("{job_id}-stage-{}", short_id());
     for (worker, _) in &remote_workers {
-        stage_remote_inputs(cfg, worker, &base_run_opts, &job_id, &map_stage_id, true).await?;
+        stage_remote_inputs(cfg, worker, &opts, &job_id, &map_stage_id, true).await?;
     }
 
     let worker_desc: Vec<String> = remote_workers
@@ -2109,7 +2151,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         .collect();
     eprintln!(
         "[rl map] Dispatching {} item(s) in {total_chunks} chunk(s) [{} | lock={} | job={job_id}]",
-        opts.items.len(),
+        map.items.len(),
         worker_desc.join(" + "),
         opts.lock.as_str()
     );
@@ -2120,7 +2162,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     let failures = Arc::new(Mutex::new(Vec::<ChunkFailure>::new()));
     let abort_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cfg_arc = Arc::new(cfg.clone());
-    let base_arc = Arc::new(base_run_opts);
+    let base_arc = Arc::new(opts);
     let mut join_set = JoinSet::new();
 
     for (worker, slots) in &remote_workers {
@@ -2134,8 +2176,8 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
             let cfg_c = Arc::clone(&cfg_arc);
             let base_c = Arc::clone(&base_arc);
             let jid = job_id.clone();
-            let retries = opts.retries;
-            let fail_fast = opts.fail_fast;
+            let retries = map.retries;
+            let fail_fast = map.fail_fast;
 
             join_set.spawn(async move {
                 loop {
@@ -2214,9 +2256,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         let cfg_c = Arc::clone(&cfg_arc);
         let base_c = Arc::clone(&base_arc);
         let jid = job_id.clone();
-        let min_ram = opts.local_min_free_mib;
-        let retries = opts.retries;
-        let fail_fast = opts.fail_fast;
+        let min_ram = base_c.local_min_free_mib;
+        let retries = map.retries;
+        let fail_fast = map.fail_fast;
 
         join_set.spawn(async move {
             loop {
@@ -2224,7 +2266,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
                     return;
                 }
                 if !participation::enabled() { return; }
-                if let (_, Some(avail)) = local_memory_mib()
+                if !pinned_local && let (_, Some(avail)) = local_memory_mib()
                     && avail < min_ram
                 {
                     eprintln!(
@@ -2295,9 +2337,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         }
     }
 
-    if ephemeral && !opts.keep_remote {
+    if ephemeral && !keep_remote {
         let cl = current_exe_or_cl();
-        let via = opts.via.as_arg();
+        let via = base_arc.via.as_arg();
         let root = &cfg.remote_staging_root;
         for (worker, _) in &remote_workers {
             let cleanup = if worker.os.eq_ignore_ascii_case("windows") {
@@ -2337,9 +2379,10 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     );
 
     Ok(MapReport {
+        plan: None,
         ok,
         job: job_id,
-        total_items: opts.items.len(),
+        total_items: map.items.len(),
         total_chunks,
         completed_by_node: comp_map,
         failed_chunks: fail_vec.len(),
@@ -2401,6 +2444,44 @@ fn round2(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inherited_log_pipe_preserves_output_and_cannot_stall_a_batch() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"job finished").await.unwrap();
+        let (parent, exited) = tokio::sync::watch::channel(());
+        drop(parent);
+        let (bytes, truncated) =
+            tokio::time::timeout(Duration::from_secs(5), read_job_log(reader, exited))
+                .await
+                .expect("worker never advanced past the inherited pipe");
+        assert!(truncated);
+        assert_eq!(bytes, b"job finished");
+        drop(writer);
+    }
+
+    #[test]
+    fn explicit_map_target_restricts_staging_and_workers() {
+        let cfg: PoolConfig = serde_json::from_value(json!({
+            "excluded": ["off"],
+            "workers": [
+                {"name": "a", "device": "host-a"},
+                {"name": "b", "device": "host-b"},
+                {"name": "off", "device": "host-off"}
+            ]
+        }))
+        .unwrap();
+        let (local, split) = map_pool(&cfg, "local", false).unwrap();
+        assert!(split && local.workers.is_empty());
+        let (peer, split) = map_pool(&cfg, "host-b", true).unwrap();
+        assert!(!split);
+        assert_eq!(peer.workers.len(), 1);
+        assert_eq!(peer.workers[0].name, "b");
+        assert!(map_pool(&cfg, "unknown", true).is_err());
+        assert!(map_pool(&cfg, "off", true).is_err());
+        assert!(map_pool(&cfg, "host-off", true).is_err());
+    }
 
     #[test]
     fn fallback_unix_command_quotes_arguments_and_expands_placeholders() {
@@ -2620,31 +2701,41 @@ mod tests {
             chunk_size: 1,
             split: true,
             room_workers: 2,
-            gpu_slots: 1,
-            lock: LockMode::Gpu,
-            via: Route::Auto,
-            job: Some("map-test".into()),
-            sync_in: Vec::new(),
-            files,
-            excludes: Vec::new(),
-            sync_delete: false,
-            checksum: false,
-            out: None,
-            shared_dir: None,
-            cwd: None,
-            env: HashMap::new(),
-            kind: kind.map(str::to_owned),
-            py_env: None,
-            py_deps: Vec::new(),
             retries: 0,
             fail_fast: false,
-            wait_secs: 60,
-            timeout_secs: None,
-            local_min_free_mib: 0,
-            keep_remote: false,
-            dry_run: true,
-            capture_output: true,
-            command: command.iter().map(|s| (*s).to_owned()).collect(),
+            run: RunOptions {
+                target: "auto".into(),
+                reserve_ram_mib: None,
+                reserve_vram_mib: None,
+                memory_limit_mib: None,
+                owner: None,
+                priority: None,
+                whole_gpu: false,
+                gpu_slots: 1,
+                lock: LockMode::Gpu,
+                via: Route::Auto,
+                job: Some("map-test".into()),
+                sync_in: Vec::new(),
+                files,
+                excludes: Vec::new(),
+                sync_delete: false,
+                checksum: false,
+                out: None,
+                shared_dir: None,
+                cwd: None,
+                env: HashMap::new(),
+                kind: kind.map(str::to_owned),
+                py_env: None,
+                py_deps: Vec::new(),
+
+                wait_secs: 60,
+                timeout_secs: None,
+                local_min_free_mib: 0,
+                keep_remote: false,
+                dry_run: true,
+                capture_output: true,
+                command: command.iter().map(|s| (*s).to_owned()).collect(),
+            },
         };
 
         for opts in [

@@ -1,7 +1,7 @@
 //! Render Link's main dashboard: compute pool jobs (running, queued, recent),
 //! load-guard status across every pool computer, detected host render/encode/
 //! build/compute processes, and a lightweight browser for rendered objects
-//! (images, 3D models, and videos).
+//! (images, 3D models, videos, and audio).
 //!
 //! Designed for minimal resource usage:
 //! - Fast polls use Render Link's HTTP guard endpoint + local disk reads
@@ -77,6 +77,7 @@ pub(super) enum ObjectCategory {
     Image,
     Model3D,
     Video,
+    Audio,
 }
 
 impl ObjectCategory {
@@ -85,6 +86,7 @@ impl ObjectCategory {
             Self::Image => "IMG",
             Self::Model3D => "3D",
             Self::Video => "VIDEO",
+            Self::Audio => "AUDIO",
         }
     }
 
@@ -93,6 +95,7 @@ impl ObjectCategory {
             Self::Image => (theme::ACCENT, theme::ACCENT_SOFT),
             Self::Model3D => (theme::GREEN, theme::GREEN_SOFT),
             Self::Video => (theme::AMBER, theme::AMBER_SOFT),
+            Self::Audio => (theme::TEXT, theme::RAISED),
         }
     }
 }
@@ -901,7 +904,7 @@ impl Gui {
                             }
                             Filter::Recent => "No finished pool jobs yet.",
                             Filter::Objects => {
-                                "No images, models, or videos found in local or retrieved outputs."
+                                "No images, models, videos, or audio found in local or retrieved outputs."
                             }
                         }
                     };
@@ -1092,7 +1095,7 @@ impl Gui {
                     (
                         Filter::Objects,
                         &labels[3],
-                        "Rendered images, 3D objects, and videos on disk",
+                        "Rendered images, 3D objects, videos, and audio on disk",
                     ),
                 ],
             );
@@ -2215,7 +2218,12 @@ fn collect_detected_processes(guards: &HashMap<String, GuardSnapshot>) -> Vec<De
                 ext.group.clone()
             };
             let kind = match ext.group.to_ascii_lowercase().as_str() {
-                "blender" | "unreal" | "bob" => "render",
+                "blender" => "render",
+                "bob" => "bob",
+                "unreal" => "unreal",
+                "llm" => "llm",
+                "voice" => "voice",
+                "ffmpeg" => "encode",
                 "cargo" => "build",
                 _ => "compute",
             };
@@ -2262,6 +2270,8 @@ pub(super) fn classify_rendered_object(path: &Path) -> Option<(ObjectCategory, S
         "glb" | "gltf" | "obj" | "fbx" | "usd" | "usdz" | "usda" | "usdc" | "stl" | "ply"
         | "blend" => ObjectCategory::Model3D,
         "mp4" | "webm" | "mov" | "mkv" => ObjectCategory::Video,
+        "wav" | "wave" | "flac" | "ogg" | "oga" | "opus" | "mp3" | "m4a" | "aac" | "aif"
+        | "aiff" => ObjectCategory::Audio,
         _ => return None,
     };
     Some((cat, ext))
@@ -2779,6 +2789,28 @@ mod tests {
                 .iter()
                 .any(|o| o.name == "turntable.mp4" && o.category == ObjectCategory::Video)
         );
+    }
+
+    #[test]
+    fn scanned_voice_takes_get_audio_cards_without_image_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let takes = dir.path().join("dialogue/runs/r1/out/takes");
+        fs::create_dir_all(&takes).unwrap();
+        let formats = ["WAV", "flac", "ogg", "mp3", "opus", "m4a"];
+        for ext in formats {
+            fs::write(takes.join(format!("line_001.{ext}")), b"audio").unwrap();
+        }
+        fs::write(takes.join("line_001.wav.tmp"), b"partial").unwrap();
+
+        let mut objects = Vec::new();
+        scan_staging_root_objects(dir.path(), "room-pc", &mut HashSet::new(), &mut objects);
+        assert_eq!(objects.len(), formats.len());
+        for take in objects {
+            assert_eq!(take.category, ObjectCategory::Audio);
+            assert_eq!(take.ext, take.ext.to_ascii_lowercase());
+            assert_eq!(take.job, "dialogue");
+            assert!(!take.supports_thumbnail());
+        }
     }
 
     #[test]

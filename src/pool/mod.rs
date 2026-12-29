@@ -11,6 +11,7 @@ pub mod guard;
 pub mod jobs;
 pub(crate) mod membership;
 pub mod participation;
+pub(crate) mod workloads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -593,31 +594,32 @@ pub(crate) async fn run_command_output(
             }
         }
 
-        async fn read_pipe(
-            mut pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-        ) -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = pipe {
-                tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await?;
-            }
-            Ok(buf)
-        }
-
         cmd.process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().context("could not spawn command")?;
         let mut guard = UnixPgroupGuard(child.id());
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
+        let out_pipe = child.stdout.take().expect("piped stdout");
+        let err_pipe = child.stderr.take().expect("piped stderr");
 
         let wait_fut = async {
-            let (status, stdout, stderr) =
-                tokio::join!(child.wait(), read_pipe(out_pipe), read_pipe(err_pipe));
+            let (exit_tx, exit_rx) = tokio::sync::watch::channel(());
+            let (status, (stdout, out_incomplete), (stderr, err_incomplete)) = tokio::join!(
+                async {
+                    let result = child.wait().await;
+                    drop(exit_tx);
+                    result
+                },
+                exec::read_job_log(out_pipe, exit_rx.clone()),
+                exec::read_job_log(err_pipe, exit_rx),
+            );
+            if out_incomplete || err_incomplete {
+                log::warn!("Computer Link exited with incomplete output");
+            }
             Ok::<_, std::io::Error>(std::process::Output {
                 status: status?,
-                stdout: stdout.unwrap_or_default(),
-                stderr: stderr.unwrap_or_default(),
+                stdout,
+                stderr,
             })
         };
 
@@ -1157,6 +1159,11 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List delegatable job kinds and their default memory reservations.
+    Workloads {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command on a computer and return its exit code.
     ///
     /// Put Render Link options before the device. Use auto to choose a computer.
@@ -1303,7 +1310,7 @@ pub struct PoolRunArgs {
     /// 2 also allows that on a card whose memory cannot be measured.
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
-    /// Workload kind tag (compute, build, test, media, render, encode, bake, unreal).
+    /// Schedule by job kind. See `rl workloads` for defaults.
     /// With `--target auto`, render, bake and unreal jobs wait for a remote worker
     /// and never fall back to a low-memory local machine.
     #[arg(long)]
@@ -1324,25 +1331,8 @@ pub struct PoolRunArgs {
     /// Minimum local free RAM (MiB) required to run locally (protects 0-swap machines).
     #[arg(long = "local-min-free-mib")]
     pub local_min_free_mib: Option<u64>,
-    /// Expected peak RAM (MiB) to reserve before starting (prevents concurrent bursts from OOMing).
-    #[arg(long = "reserve-ram-mib")]
-    pub reserve_ram_mib: Option<u64>,
-    /// Expected VRAM (MiB) to reserve on GPU nodes.
-    #[arg(long = "reserve-vram-mib")]
-    pub reserve_vram_mib: Option<u64>,
-    /// Hard per-job memory cap in MiB (`systemd-run MemoryMax` on Linux, Job Object limit on Windows; 0 = unlimited).
-    #[arg(long = "memory-limit-mib")]
-    pub memory_limit_mib: Option<u64>,
-    /// Job priority (0-100, default 50; lowest priority pool jobs pause first under RAM pressure).
-    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub priority: Option<u8>,
-    /// Owner label (e.g. thread name or agent ID) shown in `pool status` and guard alerts.
-    #[arg(long)]
-    pub owner: Option<String>,
-    /// Reserve the entire GPU exclusively, so no other GPU job runs next to this one
-    /// (off by default, also for Unreal).
-    #[arg(long = "whole-gpu")]
-    pub whole_gpu: bool,
+    #[command(flatten)]
+    pub resources: ResourceArgs,
     /// Keep ephemeral remote folder after finishing.
     #[arg(long = "keep-remote")]
     pub keep_remote: bool,
@@ -1363,7 +1353,35 @@ pub struct PoolRunArgs {
 }
 
 #[derive(ClapArgs, Clone)]
+pub struct ResourceArgs {
+    /// Expected peak RAM (MiB) to reserve before starting (prevents concurrent bursts from OOMing).
+    #[arg(long = "reserve-ram-mib")]
+    pub reserve_ram_mib: Option<u64>,
+    /// Expected VRAM (MiB) to reserve on GPU nodes.
+    #[arg(long = "reserve-vram-mib")]
+    pub reserve_vram_mib: Option<u64>,
+    /// Hard per-job memory cap in MiB (`systemd-run MemoryMax` on Linux, Job Object limit on Windows; 0 = unlimited).
+    #[arg(long = "memory-limit-mib")]
+    pub memory_limit_mib: Option<u64>,
+    /// Job priority (0-100, default 50; lowest priority pool jobs pause first under RAM pressure).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub priority: Option<u8>,
+    /// Owner label (e.g. thread name or agent ID) shown in `pool status` and guard alerts.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Reserve the entire GPU exclusively, so no other GPU job runs next to this one
+    /// (off by default, also for Unreal).
+    #[arg(long = "whole-gpu")]
+    pub whole_gpu: bool,
+}
+
+#[derive(ClapArgs, Clone)]
 pub struct PoolMapArgs {
+    /// Pin every chunk to local or one named worker. Overrides --split.
+    #[arg(long, default_value = "auto")]
+    pub target: String,
+    #[command(flatten)]
+    pub resources: ResourceArgs,
     /// Comma-separated items (repeatable).
     #[arg(long = "items")]
     pub items: Vec<String>,
@@ -1389,7 +1407,7 @@ pub struct PoolMapArgs {
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
     /// Concurrency lock lane on local and remote workers.
-    #[arg(long, value_enum, default_value_t = LockMode::Cpu)]
+    #[arg(long, value_enum, default_value_t = LockMode::Auto)]
     pub lock: LockMode,
     /// Network route: auto, lan, or tailscale.
     #[arg(long, value_enum, default_value_t = Route::Auto)]
@@ -1424,7 +1442,7 @@ pub struct PoolMapArgs {
     /// Extra KEY=VALUE environment variable (repeatable).
     #[arg(long = "env")]
     pub env: Vec<String>,
-    /// Workload kind tag.
+    /// Schedule each chunk by job kind. See `rl workloads` for defaults.
     #[arg(long)]
     pub kind: Option<String>,
     /// Pre-warmed remote Python environment (e.g. sci).
@@ -1514,6 +1532,7 @@ pub async fn main(command: PoolCommand) -> Result<i32> {
             crate::cli::history(query.as_deref(), limit, json)
         }
         PoolCommand::Status { json } => cmd_status(json).await,
+        PoolCommand::Workloads { json } => crate::cli::workloads(json),
         PoolCommand::Run(args) => cmd_run(args).await,
         PoolCommand::Submit(args) => cmd_submit(args).await,
         PoolCommand::Jobs { limit, json } => cmd_jobs(limit, json).await,
@@ -1725,12 +1744,12 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         wait_secs: args.wait.unwrap_or(exec::RUN_WAIT_SECS),
         timeout_secs: args.timeout,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
-        reserve_ram_mib: args.reserve_ram_mib,
-        reserve_vram_mib: args.reserve_vram_mib,
-        memory_limit_mib: args.memory_limit_mib,
-        priority: args.priority,
-        owner: args.owner,
-        whole_gpu: args.whole_gpu,
+        reserve_ram_mib: args.resources.reserve_ram_mib,
+        reserve_vram_mib: args.resources.reserve_vram_mib,
+        memory_limit_mib: args.resources.memory_limit_mib,
+        priority: args.resources.priority,
+        owner: args.resources.owner,
+        whole_gpu: args.resources.whole_gpu,
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
         capture_output: args.json,
@@ -1770,6 +1789,9 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
 }
 
 async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
+    if args.dry_run {
+        return cmd_run(args).await;
+    }
     let cfg = PoolConfig::load()?;
     let env = parse_env_pairs(&args.env)?;
     let opts = exec::RunOptions {
@@ -1793,12 +1815,12 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
         wait_secs: args.wait.unwrap_or(exec::SUBMIT_WAIT_SECS),
         timeout_secs: args.timeout,
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
-        reserve_ram_mib: args.reserve_ram_mib,
-        reserve_vram_mib: args.reserve_vram_mib,
-        memory_limit_mib: args.memory_limit_mib,
-        priority: args.priority,
-        owner: args.owner,
-        whole_gpu: args.whole_gpu,
+        reserve_ram_mib: args.resources.reserve_ram_mib,
+        reserve_vram_mib: args.resources.reserve_vram_mib,
+        memory_limit_mib: args.resources.memory_limit_mib,
+        priority: args.resources.priority,
+        owner: args.resources.owner,
+        whole_gpu: args.resources.whole_gpu,
         keep_remote: true,
         dry_run: args.dry_run,
         capture_output: true,
@@ -1972,31 +1994,41 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         chunk_size: args.chunk_size,
         split: args.split,
         room_workers: args.room_workers,
-        gpu_slots: args.gpu_slots,
-        lock: args.lock,
-        via: args.via,
-        job: args.job,
-        sync_in: args.sync_in,
-        files: args.files,
-        excludes: args.excludes,
-        sync_delete: args.sync_delete,
-        checksum: args.checksum,
-        out: args.out,
-        shared_dir: args.shared_dir,
-        cwd: args.cwd,
-        env,
-        kind: args.kind,
-        py_env: args.py_env,
-        py_deps: args.py_deps,
         retries: args.retries,
         fail_fast: args.fail_fast,
-        wait_secs: args.wait,
-        timeout_secs: args.timeout,
-        local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
-        keep_remote: args.keep_remote,
-        dry_run: args.dry_run,
-        capture_output: args.json,
-        command: args.command,
+        run: exec::RunOptions {
+            target: args.target,
+            reserve_ram_mib: args.resources.reserve_ram_mib,
+            reserve_vram_mib: args.resources.reserve_vram_mib,
+            memory_limit_mib: args.resources.memory_limit_mib,
+            priority: args.resources.priority,
+            owner: args.resources.owner,
+            whole_gpu: args.resources.whole_gpu,
+            gpu_slots: args.gpu_slots,
+            lock: args.lock,
+            via: args.via,
+            job: args.job,
+            sync_in: args.sync_in,
+            files: args.files,
+            excludes: args.excludes,
+            sync_delete: args.sync_delete,
+            checksum: args.checksum,
+            out: args.out,
+            shared_dir: args.shared_dir,
+            cwd: args.cwd,
+            env,
+            kind: args.kind,
+            py_env: args.py_env,
+            py_deps: args.py_deps,
+
+            wait_secs: args.wait,
+            timeout_secs: args.timeout,
+            local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
+            keep_remote: args.keep_remote,
+            dry_run: args.dry_run,
+            capture_output: args.json,
+            command: args.command,
+        },
     };
     let rep = exec::run_map(&cfg, opts).await?;
     if args.json || args.dry_run {

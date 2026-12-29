@@ -595,6 +595,25 @@ def is_blender_job(
     return False
 
 
+def unreal_kind(argv: list[str]) -> str | None:
+    unreal = False
+    headless = False
+    for i, arg in enumerate(argv):
+        low = str(arg).lower()
+        name = low.replace("\\", "/").rsplit("/", 1)[-1].strip("\"'{}")
+        if name.startswith("unrealbuildtool") or (
+            name == "ue.sh" and i + 1 < len(argv) and argv[i + 1].lower() == "build"
+        ):
+            return "unreal-build"
+        if any(m in low for m in ("unrealeditor", "unrealbuildtool", "runuat", ".uproject")) or name == "ue.sh":
+            unreal = True
+        if low == "-nullrhi":
+            headless = True
+    if unreal:
+        return "unreal-headless" if headless else "unreal"
+    return None
+
+
 def is_remote_only_in_auto(
     argv: list[str] | None = None,
     kind: str | None = None,
@@ -602,17 +621,13 @@ def is_remote_only_in_auto(
 ) -> bool:
     """Rendering, baking, and Unreal jobs must never silently fall back to low-RAM Ubuntu in `auto`."""
     k = (kind or "").strip().lower()
-    if k in ("render", "blender", "bake", "unreal"):
+    if k in ("render", "blender", "bake", "unreal", "unreal-build", "unreal-headless"):
         return True
     if (required_renderer or "").strip().lower() == "blender":
         return True
     if is_blender_job(argv, kind=kind):
         return True
-    for tok in argv or []:
-        low = str(tok).lower()
-        if any(m in low for m in ("unrealeditor", "unrealbuildtool", "runuat", ".uproject")) or low.endswith("/ue.sh") or low == "ue.sh":
-            return True
-    return False
+    return unreal_kind(argv or []) is not None
 
 
 def pick_worker(
@@ -833,14 +848,26 @@ def effective_excludes(custom: list[str], no_defaults: bool) -> list[str]:
 
 
 def infer_kind_from_argv(argv: list[str], explicit: str | None = None) -> str:
-    if explicit:
-        return explicit
-    stem = Path(argv[0]).stem.lower() if argv else ""
-    if stem in ("blender", "bob", "magick", "node"):
+    kind = (explicit or "").strip().lower()
+    if kind:
+        return {"tts": "voice", "rigging": "rig"}.get(kind, kind)
+    if unreal := unreal_kind(argv):
+        return unreal
+    name = argv[0].lower().replace("\\", "/").rsplit("/", 1)[-1].strip("\"'{}") if argv else ""
+    stem = name.removesuffix(".exe").removesuffix(".cmd")
+    if stem == "bob":
+        return "bob"
+    if stem in ("gltfpack", "gltf-transform"):
+        return "mesh"
+    if stem == "llama-cli" or (stem == "ollama" and len(argv) > 1 and argv[1].lower() == "run"):
+        return "llm"
+    if stem == "piper":
+        return "voice"
+    if stem in ("blender", "magick", "node"):
         return "render"
     if stem in ("ffmpeg", "ffprobe"):
         return "encode"
-    if stem in ("cargo", "rustc", "g++", "gcc", "clang", "clang++", "cmake", "ninja"):
+    if stem in ("cargo", "rustc", "g++", "gcc", "clang", "clang++", "cmake", "ninja", "msbuild"):
         return "build"
     return "compute"
 
@@ -1929,7 +1956,7 @@ def cmd_bob(args: argparse.Namespace, cfg: dict) -> int:
             min_free_mib=1024,
             min_disk_mib=512,
             job_name=args.job,
-            kind="render",
+            kind="bob",
         )
     return run_on_room_pc(
         cfg,
@@ -1946,7 +1973,7 @@ def cmd_bob(args: argparse.Namespace, cfg: dict) -> int:
         min_disk_mib=512,
         keep_remote=args.keep_remote,
         lock_mode="cpu",
-        kind="render",
+        kind="bob",
     )
 
 
@@ -2730,7 +2757,8 @@ def add_common_sync_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--sync-delete", action="store_true", help="Pass --delete on --sync-in so deleted local files are removed remotely")
     p.add_argument("--checksum", action="store_true", help="Hash-verify synced inputs with SHA-256 so same-size/same-mtime edits are never missed")
     p.add_argument("--job", default=None, help="Stable job name [A-Za-z0-9._-] on room-pc for fast incremental re-syncs")
-    p.add_argument("--kind", default=None, help="Workload kind tag (compute, build, test, media, render, encode, bake, unreal)")
+    p.add_argument("--kind", default=None, help="Workload kind (bob, rig, motion, mesh, render, bake, unreal-build, "
+                   "unreal-headless, unreal, voice, llm, audio, encode, build, test, compute, media)")
     p.add_argument("--seed-from", default=None, help="When creating a new --job, copy existing room-pc:~/cl-renders/<SEED>/in first so cl sync only uploads deltas")
     p.add_argument("--shared-dir", default=None, help="Shared read-only local dir synced once to room-pc:~/cl-renders/_shared/<name> (available as {shared} / $RENDER_SHARED; syntax: PATH or PATH:NAME)")
     p.add_argument("--cwd", default=None, help="Working directory (supports {in}, {out}, {work}, {shared})")

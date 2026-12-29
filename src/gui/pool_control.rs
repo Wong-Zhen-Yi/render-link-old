@@ -122,7 +122,7 @@ fn controls(ui: &mut Ui, status: &Status, saving: bool, transferring: bool) -> O
     if status.worker_update_required {
         note(
             ui,
-            "The older worker can still accept jobs. Update it when idle.",
+            "Older workers may still accept jobs or stall the queue. Update when idle.",
             theme::AMBER,
         );
         if ui.add_enabled(!status.finishing, widgets::Button::new("Update pool worker"))

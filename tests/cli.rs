@@ -268,3 +268,120 @@ fn inspect_local_jobs_and_configuration_without_changing_them() {
     assert_eq!(health["participation"]["enabled"], true);
     assert!(health["guards"]["local"].is_object());
 }
+
+#[test]
+fn workloads_and_dry_runs_share_estimates_without_submitting() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = report(home.path(), &["workloads", "--json"]);
+    for (kind, gpu) in [
+        ("bob", false),
+        ("mesh", false),
+        ("motion", false),
+        ("rig", false),
+        ("audio", false),
+        ("unreal-build", false),
+        ("unreal-headless", false),
+        ("unreal", true),
+        ("voice", true),
+        ("llm", true),
+    ] {
+        let p = profiles["workloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["kind"] == kind)
+            .unwrap();
+        let result = report(
+            home.path(),
+            &[
+                "submit",
+                "--kind",
+                kind,
+                "--dry-run",
+                "local",
+                "placeholder",
+            ],
+        );
+        let plan = &result["plan"];
+        assert_eq!(plan["kind"], kind);
+        assert_eq!(plan["reserve_ram_mib"], p["reserve_ram_mib"]);
+        assert_eq!(plan["reserve_vram_mib"], p["reserve_vram_mib"]);
+        assert_eq!(plan["lock"], if gpu { "gpu" } else { "cpu" });
+    }
+    assert!(!home.path().join(".cache/render-link/pool-runs").exists());
+}
+
+#[test]
+fn model_batches_honor_target_and_reservation_overrides() {
+    let home = tempfile::tempdir().unwrap();
+    let args = [
+        "map",
+        "--items",
+        "a,b",
+        "--split",
+        "--target",
+        "local",
+        "--kind",
+        "tts",
+        "--reserve-ram-mib",
+        "7000",
+        "--reserve-vram-mib",
+        "5000",
+        "--memory-limit-mib",
+        "9100",
+        "--whole-gpu",
+        "--owner",
+        "dialogue",
+        "--priority",
+        "73",
+        "--dry-run",
+        "--",
+        "python",
+        "take.py",
+        "{item}",
+    ];
+    let report = report(home.path(), &args);
+    let plan = &report["plan"];
+    assert_eq!(plan["target"], "local");
+    assert_eq!(plan["kind"], "voice");
+    assert_eq!(plan["lock"], "gpu");
+    assert_eq!(plan["reserve_ram_mib"], 7000);
+    assert_eq!(plan["reserve_vram_mib"], 5000);
+    assert_eq!(plan["memory_limit_mib"], 9100);
+    assert_eq!(plan["priority"], 73);
+    assert_eq!(plan["owner"], "dialogue");
+    assert_eq!(plan["whole_gpu"], true);
+    assert_eq!(report["total_chunks"], 2);
+}
+
+#[test]
+fn local_map_continues_after_failed_item_and_remains_on_target() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = isolated(home.path());
+    cmd.args([
+        "map",
+        "--target",
+        "local",
+        "--kind",
+        "audio",
+        "--items",
+        "1,0,0",
+        "--wait",
+        "8",
+        "--memory-limit-mib",
+        "0",
+        "--json",
+        "--",
+    ]);
+    if cfg!(windows) {
+        cmd.args(["cmd", "/C", "exit", "{item}"]);
+    } else {
+        cmd.args(["sh", "-c", "exit {item}"]);
+    }
+    let result = cmd.output().unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&result.stderr)));
+    assert_eq!(doc["failed_chunks"], 1, "{doc}");
+    assert_eq!(doc["completed_by_node"], serde_json::json!({"local": 2}));
+    assert_eq!(result.status.code(), Some(1));
+}
