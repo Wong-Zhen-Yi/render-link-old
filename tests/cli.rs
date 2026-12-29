@@ -10,6 +10,7 @@ fn help_lists_primary_subcommands() {
     assert!(output.status.success(), "{stdout}");
     for sub in [
         "gui",
+        "tray",
         "guard",
         "mcp",
         "status",

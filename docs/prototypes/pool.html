@@ -1,0 +1,1314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Render Link · Pool monitor</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: var(--background, #101114);
+        --text: var(--foreground, #ededf0);
+        --sub: color-mix(in srgb, var(--text) 66%, var(--bg));
+        --line: color-mix(in srgb, var(--text) 14%, var(--bg));
+        --soft: color-mix(in srgb, var(--text) 5%, var(--bg));
+        --panel: color-mix(in srgb, var(--text) 3%, var(--bg));
+        --blue: color-mix(in srgb, var(--info, #4285ff) 68%, var(--text));
+        --violet: color-mix(
+          in srgb,
+          var(--accent, #436aff) 36%,
+          color-mix(in srgb, #dc84ff 59%, var(--text))
+        );
+        --teal: color-mix(in srgb, var(--chart-2, #20c6af) 80%, var(--text));
+        --good: color-mix(in srgb, var(--success, #27c679) 76%, var(--text));
+        --amber: color-mix(in srgb, var(--warning, #ffa339) 82%, var(--text));
+        --round: var(--radius, 10px);
+        --mono: var(--font-mono, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace);
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: var(--background, #fff);
+          --text: var(--foreground, #15171a);
+          --teal: color-mix(in srgb, var(--chart-2, #0fa494) 62%, var(--text));
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--text);
+        font: 13px/1.4 var(--font-sans, system-ui, sans-serif);
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        max-width: 1030px;
+        margin: auto;
+        container-type: inline-size;
+      }
+      @media (min-width: 1060px) {
+        main {
+          margin: 32px auto;
+        }
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+      }
+      button,
+      select {
+        border: 0;
+        background: none;
+        padding: 0;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+      }
+      button:hover,
+      select:hover {
+        color: var(--text);
+        background: var(--soft);
+      }
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 2px;
+      }
+      svg {
+        display: block;
+        flex: none;
+      }
+      b,
+      strong {
+        font-weight: 600;
+      }
+      small,
+      .sub {
+        font-size: 12px;
+        color: var(--sub);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .between {
+        justify-content: space-between;
+      }
+      .mono {
+        font: 12px/1.4 var(--mono);
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid var(--line);
+        gap: 8px;
+      }
+      nav {
+        display: flex;
+        gap: 18px;
+      }
+      nav button {
+        border-bottom: 2px solid transparent;
+        color: var(--sub);
+        height: 43px;
+        font-weight: 500;
+        padding: 0 2px;
+      }
+      nav [aria-pressed='true'] {
+        border-color: var(--blue);
+        color: var(--text);
+      }
+      nav [aria-pressed='true'] svg {
+        color: var(--blue);
+      }
+      .scenario {
+        position: relative;
+        color: var(--sub);
+        display: flex;
+        align-items: center;
+        font-size: 12px;
+      }
+      .scenario svg {
+        position: absolute;
+        pointer-events: none;
+        right: 6px;
+      }
+      select {
+        appearance: none;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 5px 24px 5px 9px;
+      }
+      option {
+        background: var(--bg);
+        color: var(--text);
+      }
+      .summary {
+        display: grid;
+        grid-template-columns: clamp(155px, 28cqw, 245px) 1fr;
+        align-items: center;
+        gap: 20px;
+        margin: 19px 0;
+      }
+      #still {
+        overflow: hidden;
+        position: relative;
+        border-radius: 8px;
+        width: 100%;
+        aspect-ratio: 1.95;
+      }
+      #still svg {
+        width: 100%;
+        height: 100%;
+      }
+      #still span {
+        position: absolute;
+        bottom: 6px;
+        left: 6px;
+        background: #101119aa;
+        color: white;
+        padding: 2px 5px;
+        border-radius: 4px;
+        font: 10px var(--mono);
+      }
+      h1 {
+        font-size: 19px;
+        line-height: 1.25;
+        letter-spacing: -0.5px;
+        margin: 0;
+        font-weight: 600;
+      }
+      .percent {
+        font-size: 20px;
+        letter-spacing: -0.6px;
+        font-weight: 500;
+      }
+      .meta {
+        margin: 3px 0 13px;
+        gap: 7px;
+      }
+      .meta i {
+        width: 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: var(--sub);
+      }
+      .progress {
+        display: flex;
+        height: 6px;
+        background: var(--line);
+        border-radius: 2px;
+        overflow: hidden;
+        margin: 0 0 7px;
+        gap: 1px;
+      }
+      .progress i {
+        background: var(--ink);
+      }
+      .stage {
+        border: 1px solid var(--line);
+        border-radius: var(--round);
+        overflow: hidden;
+        background: var(--panel);
+      }
+      [data-worker='0'] {
+        --ink: var(--blue);
+      }
+      [data-worker='1'] {
+        --ink: var(--violet);
+      }
+      [data-worker='2'] {
+        --ink: var(--teal);
+      }
+      .map {
+        position: relative;
+        background: radial-gradient(color-mix(in srgb, var(--text) 11%, transparent) 0.75px, transparent 1px)
+          center/15px 15px;
+        height: 310px;
+      }
+      .map > .row {
+        position: absolute;
+        left: 19px;
+        top: 16px;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        flex: none;
+        display: inline-block;
+        border-radius: 50%;
+        background: var(--good);
+      }
+      .off {
+        background: var(--sub);
+      }
+      .routes {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      .wire {
+        fill: none;
+        stroke: var(--ink);
+        stroke-width: 1.6;
+        opacity: 0.72;
+      }
+      g[data-worker='2'] .packet {
+        animation-delay: -1.6s;
+      }
+      .packet {
+        fill: none;
+        stroke: var(--ink);
+        stroke-width: 3;
+        stroke-linecap: round;
+        stroke-dasharray: 2 98;
+        animation: send 3.2s linear infinite;
+        filter: drop-shadow(0 0 3px var(--ink));
+      }
+      @keyframes send {
+        to {
+          stroke-dashoffset: -100;
+        }
+      }
+      .paused .packet {
+        animation-play-state: paused;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .packet {
+          animation: none;
+        }
+      }
+      [data-idle] .wire {
+        stroke: var(--sub);
+        stroke-dasharray: 4 5;
+      }
+      [data-idle] .packet {
+        display: none;
+      }
+      .route {
+        position: absolute;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        padding: 3px 6px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        font: 11px var(--mono);
+        white-space: nowrap;
+        background: var(--panel);
+        color: var(--sub);
+      }
+      .route.top {
+        top: calc(26% - 19px);
+      }
+      .route.bottom {
+        top: calc(74% + 19px);
+      }
+      .node {
+        position: absolute;
+        top: 50%;
+        left: 3.5%;
+        transform: translateY(-50%);
+        width: 34%;
+        display: block;
+        text-align: left;
+        background: color-mix(in srgb, var(--text) 6%, var(--bg));
+        padding: 14px;
+        border-radius: var(--round);
+        border: 1px solid color-mix(in srgb, var(--ink) 25%, var(--line));
+        box-shadow: 0 4px 10px #0001;
+      }
+      .node.remote {
+        left: auto;
+        right: 3.5%;
+      }
+      #node1 {
+        top: 26%;
+      }
+      #node2 {
+        top: 74%;
+      }
+      .node:hover,
+      .node[aria-pressed='true'] {
+        background: color-mix(in srgb, var(--ink) 9%, var(--bg));
+        border-color: var(--ink);
+      }
+      .node[aria-pressed='true'] {
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 12%, transparent);
+      }
+      .art {
+        width: 50px;
+        height: 46px;
+        color: var(--ink);
+        margin-right: 2px;
+      }
+      .node b {
+        font-size: 14px;
+        letter-spacing: -0.2px;
+      }
+      .node small {
+        display: block;
+        font-size: 11px;
+        margin-top: 2px;
+      }
+      .node .job {
+        margin: 12px 0 6px;
+        font-size: 12px;
+        gap: 0;
+      }
+      .job .mono {
+        color: var(--ink);
+      }
+      .meter {
+        height: 4px;
+        border-radius: 3px;
+        background: color-mix(in srgb, var(--text) 12%, transparent);
+        overflow: hidden;
+      }
+      .meter div {
+        background: var(--ink);
+        height: 100%;
+      }
+      .node .dot {
+        margin-left: auto;
+        align-self: flex-start;
+        margin-top: 5px;
+      }
+      .warn {
+        color: var(--amber);
+      }
+      .worker {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        text-align: left;
+        justify-content: flex-start;
+        border-radius: 5px;
+        padding: 4px;
+        color: var(--sub);
+        font-weight: 500;
+      }
+      .worker[aria-pressed='true'] {
+        color: var(--text);
+        background: var(--soft);
+      }
+      .swatch {
+        width: 9px;
+        height: 9px;
+        background: var(--ink);
+        display: inline-block;
+        border-radius: 2px;
+      }
+      .legend {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .frames,
+      .timeline {
+        padding: 16px;
+      }
+      .tiles {
+        display: grid;
+        grid-template-columns: repeat(15, 1fr);
+        gap: 4px;
+        margin: 15px 0;
+      }
+      .tile {
+        font: 11px var(--mono);
+        border-radius: 4px;
+        border: 1px solid var(--line);
+        background: var(--soft);
+        color: var(--sub);
+        height: 26px;
+      }
+      .tile[data-worker] {
+        color: var(--ink);
+        background: color-mix(in srgb, var(--ink) 14%, var(--bg));
+        border-color: color-mix(in srgb, var(--ink) 25%, transparent);
+      }
+      .tile.rendering,
+      .block.rendering {
+        background: repeating-linear-gradient(
+          -45deg,
+          color-mix(in srgb, var(--ink) 30%, var(--bg)) 0 3px,
+          var(--panel) 3px 6px
+        );
+        border: 1px solid var(--ink);
+        color: var(--text);
+      }
+      .tile[aria-pressed='true'],
+      .block[aria-pressed='true'],
+      .tile:hover,
+      .block:hover {
+        outline: 1px solid var(--text);
+        outline-offset: 1px;
+      }
+      .tile:disabled {
+        cursor: default;
+        outline: none;
+      }
+      .axis,
+      .lane {
+        display: grid;
+        grid-template-columns: 125px 1fr;
+        align-items: center;
+      }
+      .axis {
+        margin-top: 13px;
+      }
+      .axis div {
+        display: flex;
+        justify-content: space-between;
+        color: var(--sub);
+        font: 11px var(--mono);
+      }
+      .lane {
+        height: 67px;
+        border-bottom: 1px solid var(--line);
+      }
+      .lane .sub {
+        font-size: 11px;
+        margin-left: 21px;
+      }
+      .track {
+        position: relative;
+        height: 100%;
+        background: linear-gradient(to right, var(--line) 1px, transparent 1px) 0 0/25% 100%;
+      }
+      .block {
+        position: absolute;
+        top: 17px;
+        height: 31px;
+        background: color-mix(in srgb, var(--ink) 55%, var(--bg));
+        border-radius: 3px;
+        color: var(--text);
+        font: 11px var(--mono);
+      }
+      .block:hover {
+        background: var(--ink);
+        color: var(--bg);
+      }
+      .gap {
+        position: absolute;
+        top: 17px;
+        height: 31px;
+        background: color-mix(in srgb, var(--amber) 10%, var(--bg));
+        color: var(--amber);
+        font-size: 11px;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+      }
+      .cursor {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 1px;
+        background: var(--text);
+        pointer-events: none;
+      }
+      .lane:first-of-type .cursor:before {
+        content: '';
+        border: 4px solid transparent;
+        border-top-color: var(--text);
+        position: absolute;
+        top: 0;
+        left: -3px;
+      }
+      .timeline > .sub,
+      .frames > .sub {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .timeline > .sub {
+        margin-top: 15px;
+      }
+      .inspector {
+        border-top: 1px solid var(--line);
+        padding: 15px 18px;
+        background: var(--bg);
+      }
+      .inspector b {
+        font-size: 14px;
+      }
+      .inspector .row {
+        flex-wrap: wrap;
+      }
+      #details {
+        font-size: 12px;
+        color: var(--sub);
+        margin-top: 8px;
+      }
+      #inspectName {
+        color: var(--ink);
+      }
+      #unpin {
+        color: var(--sub);
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        font-size: 11px;
+        padding: 2px 5px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      #logsButton {
+        color: var(--sub);
+        padding: 4px 7px;
+        border-radius: 5px;
+        font-size: 12px;
+      }
+      #logs {
+        font: 11px/1.8 var(--mono);
+        color: var(--sub);
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 6px;
+        background: var(--soft);
+      }
+      #logs time {
+        color: var(--ink);
+        margin-right: 10px;
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        margin-top: 10px;
+        gap: 6px;
+        color: var(--sub);
+      }
+      .controls button {
+        width: 30px;
+        height: 30px;
+        border-radius: 6px;
+        flex: none;
+      }
+      #play {
+        color: var(--text);
+      }
+      .controls .mono {
+        font-size: 11px;
+      }
+      input[type='range'] {
+        min-width: 35px;
+        flex: 1;
+        accent-color: var(--text);
+        margin: 0 5px;
+        height: 4px;
+      }
+      #demo {
+        font-size: 11px;
+        margin-left: 6px;
+        white-space: nowrap;
+      }
+      dialog {
+        padding: 0;
+        border: 1px solid var(--line);
+        border-radius: var(--round);
+        background: var(--bg);
+        color: var(--text);
+        width: min(93%, 880px);
+      }
+      dialog::backdrop {
+        background: #000a;
+      }
+      dialog .row {
+        padding: 10px 16px;
+      }
+      dialog button {
+        padding: 5px;
+      }
+      dialog svg {
+        width: 100%;
+        height: auto;
+      }
+      @container (max-width:620px) {
+        .toolbar {
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 5px;
+          padding: 0 0 8px;
+        }
+        nav {
+          gap: 14px;
+        }
+        nav button {
+          height: 36px;
+          font-size: 12px;
+          gap: 4px;
+        }
+        .scenario {
+          font-size: 11px;
+        }
+        .summary {
+          grid-template-columns: 32% 1fr;
+          margin: 14px 0;
+          gap: 10px;
+        }
+        .meta {
+          font-size: 11px;
+          margin-bottom: 8px;
+        }
+        .meta i:last-of-type,
+        .meta span:last-child {
+          display: none;
+        }
+        h1,
+        .percent {
+          font-size: 16px;
+        }
+        .summary .between {
+          font-size: 11px;
+        }
+        #still {
+          aspect-ratio: 1.45;
+        }
+        #still svg {
+          width: 135%;
+          margin-left: -17%;
+        }
+        .node {
+          padding: 9px;
+          width: 36%;
+          left: 2%;
+        }
+        .node.remote {
+          right: 2%;
+        }
+        .node .art {
+          width: 33px;
+          height: 31px;
+        }
+        .node .row:first-child {
+          display: grid;
+          grid-template-columns: 1fr auto;
+          gap: 3px;
+        }
+        .node .row:first-child > span:nth-child(2) {
+          grid-row: 2;
+          grid-column: 1/3;
+        }
+        .node b {
+          font-size: 12px;
+        }
+        .node small,
+        .route {
+          font-size: 10px;
+        }
+        .route.bottom {
+          top: calc(74% + 25px);
+        }
+        .route {
+          max-width: 23%;
+          white-space: normal;
+          text-align: center;
+          padding: 3px;
+        }
+        .node .job,
+        .job .mono {
+          font-size: 10px;
+          margin-top: 4px;
+        }
+        .map {
+          height: 343px;
+        }
+        .map > .row {
+          left: 10px;
+          top: 10px;
+          font-size: 11px;
+        }
+        .tiles {
+          grid-template-columns: repeat(10, 1fr);
+          gap: 3px;
+        }
+        .tile {
+          height: 23px;
+          font-size: 10px;
+        }
+        .timeline,
+        .frames,
+        .inspector {
+          padding: 11px;
+        }
+        .legend {
+          gap: 4px;
+        }
+        .worker {
+          font-size: 11px;
+          gap: 4px;
+        }
+        .axis,
+        .lane {
+          grid-template-columns: 95px 1fr;
+        }
+        .lane .sub {
+          font-size: 10px;
+          margin-left: 4px;
+        }
+        .axis div {
+          font-size: 9px;
+        }
+        #demo {
+          display: none;
+        }
+        .controls {
+          gap: 2px;
+        }
+        .inspector b {
+          font-size: 12px;
+        }
+        #details {
+          font-size: 11px;
+        }
+        #logsButton {
+          padding: 4px;
+          font-size: 11px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="toolbar">
+        <nav aria-label="Pool views"></nav>
+        <label class="scenario">
+          <select id="scenario" aria-label="Simulated pool scenario">
+            <option value="normal">Demo · Rendering</option>
+            <option value="hold">Demo · Memory hold</option>
+            <option value="offline">Demo · Link lost</option>
+          </select>
+        </label>
+      </div>
+      <section class="summary" aria-label="Render progress">
+        <button id="still" aria-label="Enlarge frame preview"></button>
+        <div>
+          <div class="row between">
+            <h1>Tidal Light</h1>
+            <strong class="percent" id="percent"></strong>
+          </div>
+          <div class="row sub meta">Blender Cycles<i></i>3840 × 2160<i></i><span>24 fps</span></div>
+          <div class="progress" id="progress"></div>
+          <div class="row between sub"><span id="count"></span><span id="eta"></span></div>
+        </div>
+      </section>
+      <div class="stage">
+        <section id="view" aria-label="Compute pool"></section>
+        <section class="inspector" aria-label="Selected worker">
+          <div class="row between">
+            <div class="row">
+              <b id="inspectName"></b><span id="status"></span><button id="unpin" hidden>Back to live</button>
+            </div>
+            <button id="logsButton" aria-controls="logs" aria-expanded="false"></button>
+          </div>
+          <div id="details"></div>
+          <div id="logs" hidden></div>
+        </section>
+      </div>
+      <div class="controls">
+        <button id="play"></button>
+        <button id="replay" aria-label="Replay from start" title="Replay from start"></button>
+        <span id="elapsed" class="mono"></span>
+        <input type="range" id="time" min="0" step="1" aria-label="Simulation time" />
+        <span id="duration" class="mono"></span>
+        <button id="speed" title="Change playback speed" aria-label="Change playback speed">1×</button>
+        <span id="demo">Simulated data</span>
+      </div>
+      <dialog id="zoom">
+        <div class="row between"><b id="caption"></b><button id="closeZoom">Close</button></div>
+        <div id="large"></div>
+      </dialog>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const paths = {
+        Connections: 'M7 12h4m0 0c3 0 1-6 5-6m-5 6c3 0 1 6 5 6M2 9h5v6H2zM16 3h6v6h-6zM16 15h6v6h-6z',
+        Frames: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+        Timeline: 'M3 3v18h18M7 6h7m-4 5h9M7 16h4m4 0h5',
+        down: 'm6 9 6 6 6-6',
+        up: 'm6 15 6-6 6 6',
+        pause: 'M8 5v14m8-14v14',
+        play: 'M6 4v16l13-8Z',
+        replay: 'M3 4v6h6M3.5 10a9 9 0 1 1 2 8',
+        log: 'm4 6 6 6-6 6m9 0h7',
+      };
+      function icon(key, size = 16) {
+        return (
+          '<svg aria-hidden="true" width="' +
+          size +
+          '" height="' +
+          size +
+          '" viewBox="0 0 24 24" fill="' +
+          (key === 'play' ? 'currentColor' : 'none') +
+          '" stroke="currentColor" stroke-width="' +
+          (key === 'pause' ? 3 : 1.75) +
+          '" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+          paths[key] +
+          '"/></svg>'
+        );
+      }
+      function device(i) {
+        const shapes = [
+          '<path d="M24 35v9l-9 4 16 7 10-5-10-5v-8"/><path fill="var(--panel)" d="M3 9l5-3 48 12v30l-5 3L3 37z"/><path d="M3 9l48 12v30L3 37zM51 21l5-3"/><path fill="currentColor" fill-opacity=".16" d="M7 14l40 10v21L7 34z"/><path d="M7 29l12-7 12 11 8-4 8 9M5 46l23 10-6 3L0 49z"/>',
+          '<path d="M9 11l18-8 24 9v38l-18 9L9 49z"/><path d="M9 11l24 9 18-8M33 20v39M13 17l16 6v29l-16-6z"/><path fill="currentColor" fill-opacity=".15" d="M33 20l18-8v38l-18 9Z"/><ellipse cx="42" cy="29" rx="5" ry="7" transform="rotate(16 42 29)"/><ellipse cx="42" cy="44" rx="5" ry="7" transform="rotate(16 42 44)"/><path d="m17 38 9 3m-9 1 9 3m13-25 6-3"/>',
+          '<path d="M3 43l17-11 5-25 34 10-5 28-17 12L3 46z"/><path d="M20 32l34 13M3 43l34 11 17-9M37 54v3"/><path fill="currentColor" fill-opacity=".18" d="m24 30 4-19 27 8-4 20Z"/><path d="m16 39 21 7m-17-9 21 7m-25-2 12 4"/>',
+        ];
+        return (
+          '<svg class="art" viewBox="0 0 62 62" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">' +
+          shapes[i] +
+          '</svg>'
+        );
+      }
+      // A small procedural coastal scene keeps frame previews available offline.
+      function coast(frame, id) {
+        let seed = 382;
+        const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+        const t = frame / 120,
+          x = 264 + 135 * t,
+          y = 122 - 60 * t;
+        let svg = `<svg viewBox="0 0 640 328" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+  <defs>
+    <linearGradient id="sky${id}" x2="0" y2="1"><stop stop-color="#48418c"/><stop offset=".46" stop-color="#d86c88"/><stop offset=".86" stop-color="#ffae67"/><stop offset="1" stop-color="#ffe7ad"/></linearGradient>
+    <linearGradient id="sea${id}" x2=".15" y2="1"><stop stop-color="#ffb17e"/><stop offset=".3" stop-color="#bf6683"/><stop offset="1" stop-color="#423d84"/></linearGradient>
+    <radialGradient id="sun${id}"><stop stop-color="#ffe39a"/><stop offset="1" stop-color="#ff883f" stop-opacity="0"/></radialGradient>
+  </defs><rect width="640" height="218" fill="url(#sky${id})"/>
+  <circle cx="${x}" cy="${y}" r="157" fill="url(#sun${id})"/>
+  <circle cx="${x}" cy="${y}" r="37" fill="#fff3bb"/>`;
+        for (let i = 0; i < 38; i++) {
+          const cx = random() * 720 - 50,
+            cy = random() * 125 + 20,
+            w = random() * 103 + 14;
+          svg += `<path fill="#ffd2a4" opacity="${0.06 + random() * 0.26}" d="M${cx} ${cy}l${w * 0.55} -${random() * 5} ${w * 0.45} 4Z"/>`;
+        }
+        svg +=
+          '<path fill="#b65d7b" d="M0 100L68 127 107 106 203 169 259 149 319 180 424 128 486 153 563 112 640 148V222H0Z"/><path fill="#854d7c" d="M0 143L84 120 163 167 216 159 300 201 390 174 423 179 550 129 640 138V220H0Z"/><path fill="#543e74" d="M0 79L95 132 131 166 226 192 262 213H390L464 190 533 174 640 115V218H0Z"/><path fill="#282955" d="M0 133L61 148 126 196 190 215H0Z"/><rect y="214" width="640" height="114" fill="url(#sea' +
+          id +
+          ')"/>';
+        for (let i = 0; i < 180; i++) {
+          const depth = random(),
+            w = 2 + random() * 43 * depth;
+          const reflection = i % 3 === 0;
+          const cx =
+            (reflection ? x + (random() - 0.5) * (50 + depth * 100) : random() * 650) +
+            5 * Math.sin(t * 14 + i);
+          svg += `<path stroke="${reflection ? '#ffdb93' : '#402c65'}" stroke-width="${1 + depth}" opacity="${reflection ? 0.82 : 0.28}" d="M${cx} ${215 + depth * 113}h${w}"/>`;
+        }
+        svg += `<g fill="#171932" transform="translate(${30 - 50 * t} 0)">
+    <path d="M332 268l19-9 27-4 19-19 26-9 21-34 24-9 41 5 19 12 52-14 78-57 38 185-153-29-29-12Z"/>
+    <path d="M458 192l7-70h19l7 70Z"/><path fill="#eb9877" d="M458 192l7-70h6l-4 70Z"/>
+    <path d="M460 122h29v5h-29zM463 107h23v15h-23zM459 108l15-11 16 11Z"/>
+    <path fill="#ffdd8c" d="M465 110h7v9h-7zm9 0h5v9h-5z"/>
+    <path stroke="#171932" stroke-width="2" d="M474 90v12m-18 15h37m-36 0v8m34-8v8"/>
+    <path d="M487 181v-17l13-10 16 11v24h-30Z"/>
+    <path fill="#fdbe73" d="M495 170h5v6h-5z"/>
+  </g>`;
+        for (let i = 0; i < 56; i++) {
+          const left = i % 2 === 0,
+            px = left ? random() * 151 : 539 + random() * 110;
+          const base = left ? 249 + px * 0.61 : 218 - (px - 539) * 0.45;
+          const h = 10 + random() * (left ? 88 : 52);
+          svg += `<path fill="#141731" d="M${px} ${base - h}l${h * 0.18} ${h}h-${h * 0.36}Z"/>`;
+        }
+        return (
+          svg +
+          `<path fill="#12152d" d="M0 216l40 18 17 31 70 19 47 17 71 27H0ZM403 328l53-17 69-12 21-18 94-16v63Z"/>
+   <g transform="translate(${t * 100} 0)" fill="none" stroke="#492940" stroke-width="2.8"><path d="M103 87q9-3 14 6 2-10 12-11M151 70q7-2 10 5 3-8 10-9M132 104q7-2 10 4 2-7 10-8"/></g></svg>`
+        );
+      }
+      const workers = [
+        {
+          name: 'Studio PC',
+          os: 'Linux · Local',
+          chip: 'RTX 4070',
+          seconds: 16,
+          ram: '24 / 48 GB RAM',
+          gpu: '8 / 12 GB VRAM',
+        },
+        {
+          name: 'Room PC',
+          os: 'Windows · GPU',
+          chip: 'RTX 4090',
+          seconds: 12,
+          ram: '36 / 64 GB RAM',
+          gpu: '15 / 24 GB VRAM',
+          route: 'LAN · 2 ms',
+        },
+        {
+          name: 'MacBook Air',
+          os: 'macOS · GPU',
+          chip: 'Apple M3',
+          seconds: 48,
+          ram: '10 / 16 GB unified memory',
+          route: 'Tailscale · 24 ms',
+        },
+      ];
+      const total = 120,
+        initial = 454;
+      let now = initial,
+        mode = 'Connections',
+        selected = 1,
+        pinned = null,
+        speed = 1;
+      let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let jobs = [],
+        end = 0,
+        interruption,
+        lastPreview = -1;
+      const clock = (s) => [Math.floor(s / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':');
+      const label = (n) => String(n).padStart(3, '0');
+      const pct = (j) => Math.max(0, Math.min(100, Math.floor(((now - j.start) * 100) / (j.end - j.start))));
+      const counts = (i) => jobs.filter((j) => j.worker === i && j.end <= now).length;
+      const current = (i) => jobs.find((j) => j.worker === i && j.start <= now && now < j.end);
+      const affected = (i) =>
+        interruption?.worker === i && now >= interruption.start && now < interruption.end;
+      const lost = (i) => affected(i) && interruption.offline;
+      const active = (i) => current(i) && !affected(i);
+      const focusJob = () => (pinned ? jobs[pinned - 1] : current(selected));
+      const allModes = ['Connections', 'Frames', 'Timeline'];
+
+      // Simulate next-free-worker assignment. Both interruptions start on a frame boundary.
+      function schedule() {
+        const scenario = $('scenario').value;
+        interruption = {
+          hold: { worker: 2, start: 336, end: 576, reason: 'Memory hold', offline: false },
+          offline: { worker: 1, start: 360, end: 540, reason: 'Offline', offline: true },
+        }[scenario];
+        jobs = [];
+        const free = [0, 0, 0];
+        for (let frame = 1; frame <= total; frame++) {
+          if (interruption && free[interruption.worker] === interruption.start)
+            free[interruption.worker] = interruption.end;
+          const start = Math.min(...free),
+            worker = free.indexOf(start);
+          free[worker] += workers[worker].seconds;
+          jobs.push({ frame, worker, start, end: free[worker] });
+        }
+        end = Math.max(...free);
+        $('time').max = end;
+        $('duration').textContent = clock(end);
+      }
+      function routes() {
+        return `<svg class="routes" viewBox="0 0 1000 310" preserveAspectRatio="none" aria-hidden="true">
+    ${[1, 2]
+      .map((i) => {
+        const y = i === 1 ? 81 : 229;
+        const d = `M350 155H395C468 155 414 ${y} 485 ${y}H665`;
+        return `<g data-worker="${i}" id="link${i}"><path class="wire" d="${d}" vector-effect="non-scaling-stroke"/><path class="packet" d="${d}" pathLength="100" vector-effect="non-scaling-stroke"/></g>`;
+      })
+      .join('')}</svg>`;
+      }
+      function map() {
+        return `<div class="map"><span class="row sub" id="online"></span>${routes()}
+    ${workers
+      .map(
+        (w, i) => `
+      ${i ? `<span id="route${i}" class="route ${i === 1 ? 'top' : 'bottom'}"></span>` : ''}
+      <button id="node${i}" class="node ${i ? 'remote' : ''}" data-worker="${i}" data-select="${i}">
+        <span class="row">${device(i)}<span><b>${w.name}</b><small>${w.os}</small></span><i class="dot" id="dot${i}"></i></span>
+        <span class="row job between" id="task${i}"></span>
+        <div class="meter"><div id="fill${i}"></div></div>
+      </button>`,
+      )
+      .join('')}</div>`;
+      }
+      function updateMap() {
+        $('online').innerHTML =
+          '<i class="dot"></i>' +
+          (workers.length - workers.filter((_, i) => lost(i)).length) +
+          ' of 3 online';
+        workers.forEach((w, i) => {
+          const job = current(i);
+          $('dot' + i).classList.toggle('off', Boolean(lost(i)));
+          if (i) {
+            $('link' + i).toggleAttribute('data-idle', !active(i));
+            $('route' + i).textContent = lost(i) ? 'Link lost' : w.route;
+          }
+          $('task' + i).innerHTML = affected(i)
+            ? `<span class="warn">${interruption.reason}</span>`
+            : job
+              ? `Frame ${label(job.frame)} <span class="mono">${pct(job)}%</span>`
+              : `Ready <span class="mono">${counts(i)} done</span>`;
+          $('fill' + i).style.width = (job ? pct(job) : 0) + '%';
+        });
+      }
+      const workerButton = (w, i) =>
+        `<button class="worker" data-worker="${i}" data-select="${i}"><i class="swatch"></i>${w.name}</button>`;
+      function frames() {
+        return `<div class="frames"><div class="legend">${workers.map(workerButton).join('')}</div>
+    <div class="tiles">${jobs.map((j) => `<button class="tile" id="frame${j.frame}">${label(j.frame)}</button>`).join('')}</div>
+    <div class="sub"><span id="totals"></span><span>·</span> Stripes show active frames</div></div>`;
+      }
+      function frameInfo(j) {
+        return `Frame ${label(j.frame)} · ${workers[j.worker].name} · ${j.end <= now ? 'Finished at ' + clock(j.end) : pct(j) + '% rendered'}`;
+      }
+      function updateFrames() {
+        for (const j of jobs) {
+          const el = $('frame' + j.frame);
+          const waiting = j.start > now;
+          if (waiting) {
+            delete el.dataset.worker;
+            delete el.dataset.frame;
+          } else {
+            el.dataset.worker = j.worker;
+            el.dataset.frame = j.frame;
+          }
+          el.disabled = waiting;
+          el.title = waiting ? 'Frame ' + label(j.frame) + ' · Queued' : frameInfo(j);
+          el.setAttribute('aria-label', el.title);
+          el.classList.toggle('rendering', !waiting && j.end > now);
+          el.setAttribute('aria-pressed', pinned === j.frame);
+        }
+        $('totals').textContent =
+          jobs.filter((j) => j.end <= now).length +
+          ' done · ' +
+          workers.filter((_, i) => active(i)).length +
+          ' active · ' +
+          jobs.filter((j) => j.start > now).length +
+          ' queued';
+      }
+      function timeline() {
+        return `<div class="timeline"><div class="axis"><small>Elapsed</small><div>${[0, 1, 2, 3, 4].map((n) => '<span>' + clock(Math.round((end * n) / 4)) + '</span>').join('')}</div></div>
+    ${workers
+      .map(
+        (w, i) => `<div class="lane" data-worker="${i}">
+      <div>${workerButton(w, i)}<div class="sub" id="lane${i}"></div></div>
+      <div class="track">${jobs
+        .filter((j) => j.worker === i)
+        .map(
+          (j) =>
+            `<button id="block${j.frame}" class="block" data-frame="${j.frame}" style="left:${(100 * j.start) / end}%"></button>`,
+        )
+        .join('')}
+        ${interruption?.worker === i ? `<span id="gap" class="gap" style="left:${(100 * interruption.start) / end}%"></span>` : ''}
+        <div class="cursor" id="cursor${i}"></div>
+      </div></div>`,
+      )
+      .join('')}
+    <div class="sub" id="note"></div></div>`;
+      }
+      function updateTimeline() {
+        for (const j of jobs) {
+          const el = $('block' + j.frame);
+          el.style.display = j.start > now ? 'none' : 'block';
+          if (j.start > now) continue;
+          el.style.width = 'max(3px,calc(' + (100 * (Math.min(j.end, now) - j.start)) / end + '% - 1.5px))';
+          el.classList.toggle('rendering', j.end > now);
+          el.title = frameInfo(j);
+          el.setAttribute('aria-label', el.title);
+          el.setAttribute('aria-pressed', pinned === j.frame);
+        }
+        workers.forEach((w, i) => {
+          $('lane' + i).textContent = affected(i) ? interruption.reason : counts(i) + ' finished';
+          $('cursor' + i).style.left = (100 * now) / end + '%';
+        });
+        if (interruption) {
+          const seconds = Math.max(0, Math.min(now, interruption.end) - interruption.start);
+          $('gap').style.width = (100 * seconds) / end + '%';
+          $('gap').textContent = seconds > 100 ? clock(seconds) : '';
+        }
+        $('note').textContent =
+          interruption && now >= interruption.start
+            ? workers[interruption.worker].name +
+              ' · ' +
+              interruption.reason +
+              ' at ' +
+              clock(interruption.start) +
+              (now >= interruption.end
+                ? ' · Resumed at ' + clock(interruption.end)
+                : ' · Other workers are taking new frames.')
+            : 'Each block is one frame. Select a block to inspect its timing.';
+      }
+      function inspect() {
+        const i = selected,
+          w = workers[i],
+          j = focusJob();
+        const latest = jobs.reduce(
+          (last, job) => (job.end <= now && (!last || job.end >= last.end) ? job : last),
+          null,
+        );
+        const frame = pinned || (now === end ? total : latest?.frame);
+        $('unpin').hidden = !pinned;
+        if (frame !== lastPreview) {
+          lastPreview = frame;
+          $('still').innerHTML =
+            coast(frame || 1, 'small') +
+            '<span>' +
+            (frame ? '#' + label(frame) : 'Scene preview') +
+            '</span>';
+          $('still').title = frame ? 'Enlarge frame ' + label(frame) : 'Enlarge scene preview';
+        }
+        document.querySelector('.inspector').dataset.worker = i;
+        $('inspectName').textContent = w.name;
+        $('status').textContent = j
+          ? (j.end <= now ? 'Finished' : 'Rendering') + ' frame ' + label(j.frame)
+          : affected(i)
+            ? interruption.offline
+              ? 'Disconnected'
+              : 'Waiting for memory'
+            : 'Ready';
+        $('details').textContent =
+          pinned && j
+            ? [
+                w.chip,
+                clock(j.start) + ' → ' + (j.end <= now ? clock(j.end) : 'now'),
+                Math.min(now - j.start, w.seconds) + 's',
+                j.end <= now ? 'tidal_' + label(j.frame) + '.exr' : pct(j) + '%',
+              ].join('  ·  ')
+            : affected(i)
+              ? lost(i)
+                ? 'Last seen at ' + clock(interruption.start) + ' · New frames go to the other workers.'
+                : '1 GB free of 16 GB · The load guard requires 3 GB free to start another frame.'
+              : [w.chip, w.ram, w.gpu, counts(i) + ' frames done'].filter(Boolean).join('  ·  ');
+        if (!$('logs').hidden) {
+          const events = [];
+          for (const job of jobs.filter((job) => job.worker === i && (!pinned || job.frame === pinned))) {
+            events.push([job.start, 'Started frame ' + label(job.frame) + ' on ' + w.chip]);
+            events.push([job.end, 'Saved tidal_' + label(job.frame) + '.exr in ' + w.seconds + 's']);
+          }
+          if (!pinned && interruption?.worker === i) {
+            events.push([
+              interruption.start,
+              interruption.offline ? 'Connection lost' : 'Load guard held new work',
+            ]);
+            events.unshift([interruption.end, interruption.offline ? 'Reconnected' : 'Memory recovered']);
+          }
+          $('logs').innerHTML = events
+            .filter(([s]) => s <= now)
+            .sort(([a], [b]) => a - b)
+            .slice(-4)
+            .map(([s, text]) => '<div><time>' + clock(s) + '</time>' + text + '</div>')
+            .join('');
+        }
+      }
+      function draw() {
+        const done = workers.map((_, i) => counts(i)),
+          n = done.reduce((a, b) => a + b);
+        $('percent').textContent = Math.floor((n / total) * 100) + '%';
+        $('progress').innerHTML = done
+          .map(
+            (num, i) =>
+              `<i data-worker="${i}" style="width:${(100 * num) / total}%" title="${workers[i].name} · ${num} frames"></i>`,
+          )
+          .join('');
+        $('count').textContent = n + ' / ' + total + ' frames';
+        $('eta').textContent = now === end ? 'Complete' : clock(end - now) + ' left';
+        $('time').value = now;
+        $('elapsed').textContent = clock(now);
+        document
+          .querySelectorAll('[data-select]')
+          .forEach((el) => el.setAttribute('aria-pressed', +el.dataset.select === selected));
+        if (mode === 'Connections') updateMap();
+        if (mode === 'Frames') updateFrames();
+        if (mode === 'Timeline') updateTimeline();
+        inspect();
+      }
+      function setMode(next) {
+        mode = next;
+        document
+          .querySelectorAll('nav button')
+          .forEach((b) => b.setAttribute('aria-pressed', b.textContent === mode));
+        $('view').innerHTML = { Connections: map, Frames: frames, Timeline: timeline }[mode]();
+        draw();
+      }
+      function playback(on) {
+        playing = on;
+        $('play').innerHTML = icon(on ? 'pause' : 'play', 17);
+        $('play').title = on ? 'Pause simulation' : 'Play simulation';
+        $('play').setAttribute('aria-label', $('play').title);
+        document.querySelector('main').classList.toggle('paused', !on);
+      }
+      function seek(t) {
+        now = Math.min(t, end);
+        if (now === end) playback(false);
+        if (pinned && jobs[pinned - 1].start > now) pinned = null;
+        draw();
+      }
+      function logs(show) {
+        $('logs').hidden = !show;
+        $('logsButton').setAttribute('aria-expanded', show);
+        $('logsButton').innerHTML = icon('log', 14) + 'Logs' + icon(show ? 'up' : 'down', 13);
+        inspect();
+      }
+      document.querySelector('nav').innerHTML = allModes
+        .map((m) => '<button>' + icon(m) + m + '</button>')
+        .join('');
+      document.querySelector('nav').onclick = (e) => {
+        const button = e.target.closest('button');
+        if (button) setMode(button.textContent);
+      };
+      document.querySelector('.scenario').insertAdjacentHTML('beforeend', icon('down', 14));
+      $('view').onclick = (e) => {
+        const el = e.target.closest('button');
+        if (!el || el.disabled) return;
+        if (el.dataset.frame) {
+          const n = +el.dataset.frame;
+          pinned = pinned === n ? null : n;
+          selected = jobs[n - 1].worker;
+        } else {
+          pinned = null;
+          selected = +el.dataset.select;
+        }
+        draw();
+      };
+      $('scenario').onchange = () => {
+        schedule();
+        selected = interruption?.worker ?? 1;
+        pinned = null;
+        now = initial;
+        setMode(mode);
+      };
+      $('unpin').onclick = () => {
+        pinned = null;
+        draw();
+      };
+      $('logsButton').onclick = () => logs($('logs').hidden);
+      $('time').oninput = (e) => {
+        playback(false);
+        seek(+e.target.value);
+      };
+      $('play').onclick = () => {
+        if (now === end) seek(0);
+        playback(!playing);
+      };
+      $('replay').innerHTML = icon('replay', 16);
+      $('replay').onclick = () => {
+        seek(0);
+        playback(true);
+      };
+      $('speed').onclick = () => {
+        speed = speed === 1 ? 4 : speed === 4 ? 16 : 1;
+        $('speed').textContent = speed + '×';
+      };
+      $('still').onclick = () => {
+        $('large').innerHTML = coast(lastPreview || 1, 'large');
+        $('caption').textContent =
+          'Tidal Light · ' + (lastPreview ? 'Frame ' + label(lastPreview) : 'Scene preview');
+        $('zoom').showModal();
+      };
+      $('closeZoom').onclick = () => $('zoom').close();
+      $('zoom').onclick = (e) => {
+        if (e.target === $('zoom')) $('zoom').close();
+      };
+      schedule();
+      setMode(mode);
+      logs(false);
+      playback(playing);
+      setInterval(() => {
+        if (playing && !document.hidden && !$('zoom').open) seek(now + speed);
+      }, 1000);
+    </script>
+  </body>
+</html>

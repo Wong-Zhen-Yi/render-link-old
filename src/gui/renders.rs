@@ -12,6 +12,12 @@
 //! - Thumbnails decode lazily one at a time on a background thread at most
 //!   160×100 px (<= 12 textures in GPU memory, files > 32 MiB skipped).
 
+mod dashboard;
+mod frames;
+mod timeline;
+
+use dashboard::{Page, Preferences};
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,8 +36,8 @@ use crate::pool::guard::{self, GuardSnapshot, GuardState};
 use crate::pool::jobs::{self, CancelReport, JobsReport, LogsReport};
 use crate::util::open_in_file_manager;
 
-/// Fast poll cadence (QUIC PoolGuard + local disk) while the Renders tab is visible.
-const FAST_REFRESH: Duration = Duration::from_secs(5);
+/// Maximum number of image records indexed separately from the object gallery.
+const MAX_FRAMES: usize = 512;
 /// Per-peer timeout for `Request::PoolGuard`.
 const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum interval between automatic remote SSH `list_jobs` refreshes when
@@ -168,6 +174,8 @@ struct DetectedProcessItem {
 }
 
 struct FastSnapshot {
+    peers: Vec<dashboard::Peer>,
+    config_error: Option<String>,
     guards: HashMap<String, GuardSnapshot>,
     local_jobs: JobsReport,
     objects: Vec<RenderedObject>,
@@ -281,6 +289,14 @@ impl ThumbCache {
 }
 
 pub(super) struct RendersView {
+    page: Page,
+    preferences: Preferences,
+    peers: Vec<dashboard::Peer>,
+    config_error: Option<String>,
+    selected_node: Option<String>,
+    selected_run: Option<String>,
+    timeline_minutes: u64,
+    frames: frames::Frames,
     guards: HashMap<String, GuardSnapshot>,
     local_jobs: JobsReport,
     remote_jobs: JobsReport,
@@ -304,7 +320,6 @@ pub(super) struct RendersView {
     log_order: Vec<String>,
     log_job: BgTask<(String, Result<LogsReport, String>)>,
     log_loading: Option<String>,
-    thumbnails_enabled: bool,
     thumbs: ThumbCache,
     open_error: Option<String>,
 }
@@ -312,6 +327,14 @@ pub(super) struct RendersView {
 impl Default for RendersView {
     fn default() -> Self {
         Self {
+            page: Page::default(),
+            preferences: Preferences::default(),
+            peers: Vec::new(),
+            config_error: None,
+            selected_node: None,
+            selected_run: None,
+            timeline_minutes: 0,
+            frames: frames::Frames::default(),
             guards: HashMap::new(),
             local_jobs: JobsReport {
                 active: Vec::new(),
@@ -341,7 +364,6 @@ impl Default for RendersView {
             log_order: Vec::new(),
             log_job: BgTask::default(),
             log_loading: None,
-            thumbnails_enabled: true,
             thumbs: ThumbCache::default(),
             open_error: None,
         }
@@ -382,7 +404,7 @@ impl RendersView {
 }
 
 impl Gui {
-    /// Triggers fast QUIC + local disk polling and change-driven remote worker
+    /// Triggers fast HTTP + local disk polling and change-driven remote worker
     /// history polling while the Renders tab is visible.
     fn refresh_renders(&mut self, ctx: &egui::Context, force_remote: bool) {
         self.renders.thumbs.poll(ctx);
@@ -394,7 +416,17 @@ impl Gui {
             self.renders.last_live_signature = new_sig;
             self.renders.guards = snap.guards;
             self.renders.local_jobs = snap.local_jobs;
+            self.renders.peers = snap.peers;
+            self.renders.config_error = snap.config_error;
+            // A render can overwrite an existing path or finish a partial file.
+            // Retry failed previews and invalidate changed thumbnails on refresh.
+            self.renders.thumbs.entries.retain(|path, state| {
+                !matches!(state, ThumbState::Failed)
+                    && self.renders.frames.unchanged(path, &snap.objects)
+            });
+            self.renders.frames.update(&snap.objects);
             self.renders.objects = snap.objects;
+            self.renders.objects.truncate(MAX_OBJECTS);
             self.renders.staging_root = snap.staging_root;
             self.renders.remote_worker_count = snap.remote_worker_count;
             self.renders.heard_fast = Some(Instant::now());
@@ -419,15 +451,8 @@ impl Gui {
                 Ok(report) => {
                     self.renders.remote_jobs = report;
                     self.renders.remote_error = None;
-                    // Re-merge newly discovered pulled outputs from remote jobs.
-                    let staging = self.renders.staging_root.clone();
-                    let local_name = self.local_device_name().to_ascii_lowercase();
-                    self.renders.objects = collect_rendered_objects(
-                        &self.renders.local_jobs,
-                        &self.renders.remote_jobs,
-                        &staging,
-                        &local_name,
-                    );
+                    // Re-index pulled files on the background scanner, never on the UI thread.
+                    self.renders.asked_fast = None;
                 }
                 Err(e) => {
                     self.renders.remote_error = Some(e);
@@ -491,7 +516,7 @@ impl Gui {
             || self
                 .renders
                 .asked_fast
-                .is_none_or(|at| at.elapsed() >= FAST_REFRESH);
+                .is_none_or(|at| at.elapsed() >= self.renders.preferences.interval());
         if inactive || self.renders.fast_job.is_running() || !due_fast {
             return;
         }
@@ -503,18 +528,26 @@ impl Gui {
             let local_name = me.clone();
             let mut asks = tokio::task::JoinSet::new();
             let local_handle = tokio::task::spawn_blocking(move || {
-                let cfg = PoolConfig::load().ok();
+                let config = PoolConfig::load();
+                let config_error = config.as_ref().err().map(|e| format!("{e:#}"));
+                let cfg = config.ok();
                 let staging_root = cfg
                     .as_ref()
                     .map(|c| c.remote_staging_root.clone())
                     .unwrap_or_else(|| "cl-renders".to_owned());
-                let peers: Vec<String> = cfg
+                let peers: Vec<dashboard::Peer> = cfg
                     .as_ref()
                     .map(|c| {
                         c.workers
                             .iter()
                             .filter(|w| w.enabled && !c.is_excluded(&w.name))
-                            .map(|w| w.device.to_ascii_lowercase())
+                            .filter(|w| !w.device.eq_ignore_ascii_case(&local_name))
+                            .map(|w| dashboard::Peer {
+                                device: w.device.to_ascii_lowercase(),
+                                alias: w.name.clone(),
+                                os: w.os.clone(),
+                                response: None,
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -545,34 +578,45 @@ impl Gui {
                     staging_root,
                     remote_worker_count,
                     peers,
+                    config_error,
                 )
             });
 
-            let (local_guard, local_jobs, objects, staging_root, remote_worker_count, peers) =
-                local_handle.await.unwrap_or_else(|_| {
-                    (
-                        guard::local_snapshot(),
-                        JobsReport {
-                            active: Vec::new(),
-                            recent: Vec::new(),
-                        },
-                        Vec::new(),
-                        "cl-renders".to_owned(),
-                        0,
-                        Vec::new(),
-                    )
-                });
+            let (
+                local_guard,
+                local_jobs,
+                objects,
+                staging_root,
+                remote_worker_count,
+                peers,
+                config_error,
+            ) = local_handle.await.unwrap_or_else(|_| {
+                (
+                    guard::local_snapshot(),
+                    JobsReport {
+                        active: Vec::new(),
+                        recent: Vec::new(),
+                    },
+                    Vec::new(),
+                    "cl-renders".to_owned(),
+                    0,
+                    Vec::new(),
+                    Some("Local pool check interrupted".to_owned()),
+                )
+            });
 
-            for name in peers {
+            for mut peer in peers {
                 asks.spawn(async move {
+                    let start = Instant::now();
                     let snap = tokio::time::timeout(
                         GUARD_TIMEOUT,
-                        guard::fetch_remote_snapshot(&name, port),
+                        guard::fetch_remote_snapshot(&peer.device, port),
                     )
                     .await
                     .ok()
                     .and_then(Result::ok);
-                    (name, snap)
+                    peer.response = snap.as_ref().map(|_| start.elapsed());
+                    (peer, snap)
                 });
             }
 
@@ -583,13 +627,18 @@ impl Gui {
                 me
             };
             guards.insert(key, local_guard);
-            for (name, snap) in asks.join_all().await {
+            let mut peers = Vec::new();
+            for (peer, snap) in asks.join_all().await {
                 if let Some(snap) = snap {
-                    guards.insert(name, snap);
+                    guards.insert(peer.device.clone(), snap);
                 }
+                peers.push(peer);
             }
+            peers.sort_by(|a, b| a.device.cmp(&b.device));
 
             FastSnapshot {
+                peers,
+                config_error,
                 guards,
                 local_jobs,
                 objects,
@@ -681,7 +730,7 @@ impl Gui {
             let wake_in = if has_live {
                 Duration::from_secs(1)
             } else {
-                FAST_REFRESH
+                self.renders.preferences.interval()
             };
             ctx.request_repaint_after(wake_in);
         }
@@ -695,18 +744,249 @@ impl Gui {
         ui.set_clip_rect(inner.intersect(ui.clip_rect()));
         let ui = &mut ui;
 
+        if self.renders.navigation(ui) {
+            self.refresh_renders(&ctx, true);
+        }
+        if self.renders.page == Page::Settings {
+            self.renders.settings(ui);
+            return;
+        }
+        if let Some(error) = &self.renders.config_error {
+            ui.colored_label(theme::AMBER, error);
+        }
+        if self.renders.page == Page::Jobs {
+            self.jobs_toolbar(
+                ui,
+                &local_name,
+                active_jobs.len() + detected.len(),
+                recent_jobs.len(),
+            );
+        }
+
+        // Optional status/error banner (cancel feedback, open error, or remote warning).
+        if let Some((msg, is_err)) = &self.renders.cancel_feedback {
+            ui.add_space(4.0);
+            let color = if *is_err { theme::AMBER } else { theme::GREEN };
+            ui.label(RichText::new(msg).small().color(color));
+        }
+        if let Some(err) = &self.renders.open_error {
+            ui.add_space(2.0);
+            ui.label(RichText::new(err).small().color(theme::AMBER));
+        }
+
+        ui.add_space(4.0);
+
+        let footer = if self.renders.remote_error.is_some() {
+            20.0
+        } else {
+            0.0
+        };
+        let list_height = (ui.available_height() - footer).max(0.0);
+
+        let mut action_logs: Option<(String, String)> = None;
+        let mut action_cancel: Option<String> = None;
+        let mut action_open: Option<PathBuf> = None;
+        let mut switch_to_objects = false;
+        let now = now_ms();
+
+        egui::ScrollArea::vertical()
+            .id_salt(("renders-body", self.renders.page))
+            .max_height(list_height)
+            .min_scrolled_height(list_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                match self.renders.page {
+                    Page::Connections => {
+                        self.renders.connections(ui, &local_name, &active_jobs);
+                        let node = self.renders.selected_node.as_deref().unwrap_or(&local_name);
+                        let jobs: Vec<_> = pool_jobs
+                            .iter()
+                            .filter(|j| self.renders.on_node(&j.computer, node))
+                            .collect();
+                        let processes: Vec<_> = detected
+                            .iter()
+                            .filter(|p| p.computer.eq_ignore_ascii_case(node))
+                            .collect();
+                        if !jobs.is_empty() {
+                            section_heading(ui, "Jobs on this computer", jobs.len());
+                            for job in jobs {
+                                paint_pool_job(
+                                    ui,
+                                    job,
+                                    now,
+                                    &mut self.renders,
+                                    &mut action_logs,
+                                    &mut action_cancel,
+                                    &mut action_open,
+                                );
+                            }
+                        }
+                        if !processes.is_empty() {
+                            section_heading(ui, "Detected processes", processes.len());
+                            for process in processes {
+                                paint_detected_row(ui, process);
+                            }
+                        }
+                        return;
+                    }
+                    Page::Timeline => {
+                        if let Some(job) = self.renders.timeline(ui, &pool_jobs, now, &local_name) {
+                            paint_pool_job(
+                                ui,
+                                job,
+                                now,
+                                &mut self.renders,
+                                &mut action_logs,
+                                &mut action_cancel,
+                                &mut action_open,
+                            );
+                        }
+                        return;
+                    }
+                    Page::Frames => {
+                        self.renders.show_frames(ui, &local_name, &mut action_open);
+                        return;
+                    }
+                    Page::Settings => return,
+                    Page::Jobs => {}
+                }
+                let filter = self.renders.filter;
+                let live = matches!(filter, Filter::All | Filter::Active);
+                let history = matches!(filter, Filter::All | Filter::Recent);
+                let outputs = matches!(filter, Filter::All | Filter::Objects);
+                let has_objects = outputs && !self.renders.objects.is_empty();
+                if !(live && has_live || history && !recent_jobs.is_empty() || has_objects) {
+                    let note = if self.renders.heard_fast.is_none() {
+                        "Checking computers in the pool…"
+                    } else {
+                        match filter {
+                            Filter::All => "No render jobs or outputs found yet across the pool.",
+                            Filter::Active => {
+                                "No active render or compute jobs across the pool right now."
+                            }
+                            Filter::Recent => "No finished pool jobs yet.",
+                            Filter::Objects => {
+                                "No images, models, or videos found in local or retrieved outputs."
+                            }
+                        }
+                    };
+                    empty_note(ui, note);
+                    return;
+                }
+                if live && !active_jobs.is_empty() {
+                    section_heading(ui, "Active pool jobs", active_jobs.len());
+                    for job in active_jobs {
+                        paint_pool_job(
+                            ui,
+                            job,
+                            now,
+                            &mut self.renders,
+                            &mut action_logs,
+                            &mut action_cancel,
+                            &mut action_open,
+                        );
+                    }
+                    ui.add_space(8.0);
+                }
+                if live && !detected.is_empty() {
+                    section_heading(ui, "Detected host processes", detected.len());
+                    for item in &detected {
+                        paint_detected_row(ui, item);
+                    }
+                    ui.add_space(8.0);
+                }
+                if has_objects {
+                    let count = self.renders.objects.len();
+                    let limit = if filter == Filter::All {
+                        ui.horizontal(|ui| {
+                            section_heading(ui, "Rendered objects", count);
+                            if count > 6 {
+                                let label = format!("View all {count}");
+                                switch_to_objects = ui
+                                    .add(Button::new(&label).kind(Kind::Ghost).height(22.0))
+                                    .clicked();
+                            }
+                        });
+                        count.min(6)
+                    } else {
+                        count
+                    };
+                    paint_objects_grid(
+                        ui,
+                        &ctx,
+                        &self.renders.objects[..limit],
+                        self.renders.preferences.thumbnails,
+                        &mut self.renders.thumbs,
+                        &mut action_open,
+                    );
+                    ui.add_space(8.0);
+                }
+                if history && !recent_jobs.is_empty() {
+                    if filter == Filter::All {
+                        section_heading(ui, "Recent pool jobs", recent_jobs.len());
+                    }
+                    for job in recent_jobs {
+                        paint_pool_job(
+                            ui,
+                            job,
+                            now,
+                            &mut self.renders,
+                            &mut action_logs,
+                            &mut action_cancel,
+                            &mut action_open,
+                        );
+                    }
+                }
+            });
+
+        if let Some(err) = &self.renders.remote_error {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Remote worker history: {err}"))
+                        .small()
+                        .color(theme::AMBER),
+                )
+                .truncate(),
+            )
+            .on_hover_text(err);
+        }
+
+        if switch_to_objects {
+            self.renders.filter = Filter::Objects;
+        }
+        if let Some((run_id, computer)) = action_logs {
+            self.request_job_logs(&ctx, run_id, computer);
+        }
+        if let Some(run_id) = action_cancel {
+            self.request_cancel_job(&ctx, run_id);
+        }
+        if let Some(path) = action_open {
+            match open_in_file_manager(&path) {
+                Ok(()) => self.renders.open_error = None,
+                Err(e) => self.renders.open_error = Some(format!("{e:#}")),
+            }
+        }
+    }
+
+    fn jobs_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        local_name: &str,
+        active_total: usize,
+        recent_total: usize,
+    ) {
         // 1. Pool & Load Guard overview across all pool computers.
-        self.renders_pool_strip(ui, &local_name);
+        self.renders_pool_strip(ui, local_name);
         ui.add_space(6.0);
 
         // 2. Toolbar: segmented filters + Thumbnails toggle + Refresh.
-        let active_total = active_jobs.len() + detected.len();
+
         let object_count = self.renders.objects.len();
-        let all_total = active_total + recent_jobs.len();
+        let all_total = active_total + recent_total;
         let labels = [
             format!("All {all_total}"),
             format!("Active {active_total}"),
-            format!("Recent {}", recent_jobs.len()),
+            format!("Recent {recent_total}"),
             format!("Objects {object_count}"),
         ];
         let mut trigger_refresh = false;
@@ -785,7 +1065,7 @@ impl Gui {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     show_right_controls(
                         ui,
-                        &mut self.renders.thumbnails_enabled,
+                        &mut self.renders.preferences.thumbnails,
                         &mut self.renders.thumbs,
                         &mut trigger_refresh,
                         loading,
@@ -795,7 +1075,7 @@ impl Gui {
             } else {
                 show_right_controls(
                     ui,
-                    &mut self.renders.thumbnails_enabled,
+                    &mut self.renders.preferences.thumbnails,
                     &mut self.renders.thumbs,
                     &mut trigger_refresh,
                     loading,
@@ -805,242 +1085,7 @@ impl Gui {
         });
 
         if trigger_refresh {
-            self.refresh_renders(&ctx, true);
-        }
-
-        // Optional status/error banner (cancel feedback, open error, or remote warning).
-        if let Some((msg, is_err)) = &self.renders.cancel_feedback {
-            ui.add_space(4.0);
-            let color = if *is_err { theme::AMBER } else { theme::GREEN };
-            ui.label(RichText::new(msg).small().color(color));
-        }
-        if let Some(err) = &self.renders.open_error {
-            ui.add_space(2.0);
-            ui.label(RichText::new(err).small().color(theme::AMBER));
-        }
-
-        ui.add_space(4.0);
-
-        let footer = if self.renders.remote_error.is_some() {
-            20.0
-        } else {
-            0.0
-        };
-        let list_height = (ui.available_height() - footer).max(0.0);
-
-        let mut action_logs: Option<(String, String)> = None;
-        let mut action_cancel: Option<String> = None;
-        let mut action_open: Option<PathBuf> = None;
-        let mut switch_to_objects = false;
-        let now = now_ms();
-
-        egui::ScrollArea::vertical()
-            .id_salt("renders-body")
-            .max_height(list_height)
-            .min_scrolled_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.renders.filter {
-                Filter::Objects => {
-                    if self.renders.objects.is_empty() {
-                        empty_note(
-                            ui,
-                            if self.renders.heard_fast.is_none() {
-                                "Looking for rendered objects…"
-                            } else {
-                                "No rendered images, 3D models, or videos found yet in ~/cl-renders or pulled job outputs."
-                            },
-                        );
-                    } else {
-                        paint_objects_grid(
-                            ui,
-                            &ctx,
-                            &self.renders.objects,
-                            self.renders.thumbnails_enabled,
-                            &mut self.renders.thumbs,
-                            &mut action_open,
-                        );
-                    }
-                }
-                Filter::Active => {
-                    if active_jobs.is_empty() && detected.is_empty() {
-                        empty_note(
-                            ui,
-                            if self.renders.heard_fast.is_none() {
-                                "Checking computers in the pool…"
-                            } else {
-                                "No active render or compute jobs across the pool right now."
-                            },
-                        );
-                    } else {
-                        if !active_jobs.is_empty() {
-                            section_heading(ui, "Pool queue & running", active_jobs.len());
-                            for item in &active_jobs {
-                                paint_pool_job(
-                                    ui,
-                                    item,
-                                    now,
-                                    &mut self.renders,
-                                    &mut action_logs,
-                                    &mut action_cancel,
-                                    &mut action_open,
-                                );
-                            }
-                        }
-                        if !detected.is_empty() {
-                            if !active_jobs.is_empty() {
-                                ui.add_space(8.0);
-                            }
-                            section_heading(ui, "Detected host processes", detected.len());
-                            for proc_item in &detected {
-                                paint_detected_row(ui, proc_item);
-                            }
-                        }
-                    }
-                }
-                Filter::Recent => {
-                    if recent_jobs.is_empty() {
-                        empty_note(
-                            ui,
-                            if self.renders.heard_fast.is_none() {
-                                "Reading recent pool runs…"
-                            } else {
-                                "No finished pool jobs yet."
-                            },
-                        );
-                    } else {
-                        for item in &recent_jobs {
-                            paint_pool_job(
-                                ui,
-                                item,
-                                now,
-                                &mut self.renders,
-                                &mut action_logs,
-                                &mut action_cancel,
-                                &mut action_open,
-                            );
-                        }
-                    }
-                }
-                Filter::All => {
-                    let nothing = active_jobs.is_empty()
-                        && detected.is_empty()
-                        && recent_jobs.is_empty()
-                        && self.renders.objects.is_empty();
-                    if nothing {
-                        empty_note(
-                            ui,
-                            if self.renders.heard_fast.is_none() {
-                                "Checking computers in the pool…"
-                            } else {
-                                "No render jobs or outputs found yet across the pool."
-                            },
-                        );
-                        return;
-                    }
-
-                    if !active_jobs.is_empty() {
-                        section_heading(ui, "Active pool jobs", active_jobs.len());
-                        for item in &active_jobs {
-                            paint_pool_job(
-                                ui,
-                                item,
-                                now,
-                                &mut self.renders,
-                                &mut action_logs,
-                                &mut action_cancel,
-                                &mut action_open,
-                            );
-                        }
-                        ui.add_space(8.0);
-                    }
-
-                    if !detected.is_empty() {
-                        section_heading(ui, "Detected host processes", detected.len());
-                        for proc_item in &detected {
-                            paint_detected_row(ui, proc_item);
-                        }
-                        ui.add_space(8.0);
-                    }
-
-                    if !self.renders.objects.is_empty() {
-                        ui.horizontal(|ui| {
-                            section_heading(ui, "Rendered objects", self.renders.objects.len());
-                            if self.renders.objects.len() > 6 {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let view_all =
-                                            format!("View all {}", self.renders.objects.len());
-                                        if ui
-                                            .add(
-                                                Button::new(&view_all)
-                                                    .kind(Kind::Ghost)
-                                                    .height(22.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            switch_to_objects = true;
-                                        }
-                                    },
-                                );
-                            }
-                        });
-                        let preview_slice =
-                            &self.renders.objects[..self.renders.objects.len().min(6)];
-                        paint_objects_grid(
-                            ui,
-                            &ctx,
-                            preview_slice,
-                            self.renders.thumbnails_enabled,
-                            &mut self.renders.thumbs,
-                            &mut action_open,
-                        );
-                        ui.add_space(8.0);
-                    }
-
-                    if !recent_jobs.is_empty() {
-                        section_heading(ui, "Recent pool jobs", recent_jobs.len());
-                        for item in &recent_jobs {
-                            paint_pool_job(
-                                ui,
-                                item,
-                                now,
-                                &mut self.renders,
-                                &mut action_logs,
-                                &mut action_cancel,
-                                &mut action_open,
-                            );
-                        }
-                    }
-                }
-            });
-
-        if let Some(err) = &self.renders.remote_error {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("Remote worker history: {err}"))
-                        .small()
-                        .color(theme::AMBER),
-                )
-                .truncate(),
-            )
-            .on_hover_text(err);
-        }
-
-        if switch_to_objects {
-            self.renders.filter = Filter::Objects;
-        }
-        if let Some((run_id, computer)) = action_logs {
-            self.request_job_logs(&ctx, run_id, computer);
-        }
-        if let Some(run_id) = action_cancel {
-            self.request_cancel_job(&ctx, run_id);
-        }
-        if let Some(path) = action_open {
-            match open_in_file_manager(&path) {
-                Ok(()) => self.renders.open_error = None,
-                Err(e) => self.renders.open_error = Some(format!("{e:#}")),
-            }
+            self.refresh_renders(ui.ctx(), true);
         }
     }
 
@@ -2196,7 +2241,33 @@ fn collect_rendered_objects(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut objects = Vec::new();
 
-    // 1. Outputs from local and pulled remote job records.
+    // Job records cap their output lists and omit in-progress files. Read only
+    // local output directories, including results that have been pulled here.
+    let mut scanned = HashSet::new();
+    for rec in local_jobs.active.iter().chain(&local_jobs.recent) {
+        if let Some(dir) = rec
+            .out_dir
+            .as_deref()
+            .filter(|d| Path::new(d).is_absolute())
+            && scanned.insert(dir)
+        {
+            let computer = if rec.target.eq_ignore_ascii_case("local") {
+                local_name
+            } else {
+                &rec.target
+            };
+            scan_out_dir(
+                Path::new(dir),
+                &rec.job,
+                computer,
+                2,
+                &mut seen,
+                &mut objects,
+            );
+        }
+    }
+
+    // Also include individual outputs without a local directory.
     for rec in local_jobs
         .recent
         .iter()
@@ -2214,7 +2285,7 @@ fn collect_rendered_objects(
         }
     }
 
-    // 2. Bounded scan of local `~/<staging_root>/` job output folders (for worker hosts
+    // Bounded scan of local `~/<staging_root>/` job output folders (for worker hosts
     //    like Windows room-pc where renders live in `~/cl-renders/<job>/runs/*/out`).
     if let Some(home) = crate::pool::home_dir() {
         let root = home.join(staging_root);
@@ -2226,7 +2297,7 @@ fn collect_rendered_objects(
             .cmp(&a.modified_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
-    objects.truncate(MAX_OBJECTS);
+    objects.truncate(MAX_FRAMES);
     objects
 }
 
@@ -2297,9 +2368,18 @@ fn scan_out_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten().take(48) {
+    for entry in entries.flatten().take(MAX_FRAMES) {
+        if out.len() >= MAX_FRAMES * 2 {
+            break;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
             if depth_left > 0 {
                 scan_out_dir(&path, job_name, computer, depth_left - 1, seen, out);
             }
@@ -2495,7 +2575,7 @@ mod tests {
     use crate::pool::guard::{ExternalHeavyGroup, GuardPolicy, ManagedJobInfo, WaitingJobInfo};
     use crate::pool::jobs::JobRecord;
 
-    fn sample_guard(node: &str) -> GuardSnapshot {
+    pub(super) fn sample_guard(node: &str) -> GuardSnapshot {
         GuardSnapshot {
             pool_enabled: Some(true),
             node: node.into(),
@@ -2688,10 +2768,63 @@ mod tests {
     }
 
     #[test]
+    fn monitor_pages_show_guard_failures_jobs_and_settings() {
+        let ctx = egui::Context::default();
+        let mut app = Gui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Default::default(),
+        )
+        .unwrap();
+        let local = app.local_name.to_ascii_lowercase();
+        app.renders.heard_fast = Some(Instant::now());
+        app.renders.asked_fast = Some(Instant::now());
+        app.renders.remote_loaded = true;
+        app.renders
+            .guards
+            .insert(local.clone(), sample_guard(&local));
+        app.renders.peers.push(dashboard::Peer {
+            device: "peer".into(),
+            alias: "studio".into(),
+            os: "windows".into(),
+            response: None,
+        });
+        assert_eq!(app.renders.page, Page::Connections);
+        assert!(app.renders.on_node("STUDIO", "peer"));
+        for (page, label) in [
+            (Page::Connections, "Guard unavailable"),
+            (Page::Frames, "Rendered frames"),
+            (Page::Timeline, "Job timeline"),
+            (Page::Settings, "Monitor preferences"),
+        ] {
+            app.renders.page = page;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 460.0))),
+                    ..Default::default()
+                },
+                |ui| app.renders_well(ui, ui.available_rect_before_wrap()),
+            );
+            output.textures_delta.clear();
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text==label)),
+                "missing {label} on {page:?}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_well_paints_pool_strip_jobs_detected_processes_and_objects() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let mut app = Gui::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Default::default(),
+        )
+        .unwrap();
+        app.renders.page = Page::Jobs;
         app.renders.heard_fast = Some(Instant::now());
         app.renders.asked_fast = Some(Instant::now());
         app.renders.remote_loaded = true;

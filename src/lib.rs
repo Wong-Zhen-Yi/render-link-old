@@ -35,6 +35,8 @@ struct Cli {
 enum Command {
     /// Open the Render Link desktop window.
     Gui,
+    /// Start Render Link in the system tray with the monitor closed.
+    Tray,
     /// Run the background load-guard daemon and HTTP snapshot server on this computer.
     Guard {
         /// TCP port for read-only load-guard JSON snapshots (GET /guard).
@@ -93,14 +95,15 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
         return Ok(());
     }
     let Some(command) = cli.command else {
-        return launch_gui(prefer_gui_binary);
+        return launch_gui(prefer_gui_binary, false);
     };
     dispatch(command, prefer_gui_binary)
 }
 
 fn dispatch(command: Command, prefer_gui_binary: bool) -> Result<()> {
     match command {
-        Command::Gui => launch_gui(prefer_gui_binary),
+        Command::Gui => launch_gui(prefer_gui_binary, false),
+        Command::Tray => launch_gui(prefer_gui_binary, true),
         Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         Command::Pool { command } | Command::Direct(command) => {
@@ -110,7 +113,7 @@ fn dispatch(command: Command, prefer_gui_binary: bool) -> Result<()> {
     }
 }
 
-fn launch_gui(prefer_gui_binary: bool) -> Result<()> {
+fn launch_gui(prefer_gui_binary: bool, tray_only: bool) -> Result<()> {
     #[cfg(windows)]
     if prefer_gui_binary
         && let Ok(exe) = std::env::current_exe()
@@ -119,7 +122,7 @@ fn launch_gui(prefer_gui_binary: bool) -> Result<()> {
         let gui_exe = dir.join(format!("{PROGRAM}.exe"));
         if gui_exe.is_file() && gui_exe != exe {
             let mut cmd = std::process::Command::new(&gui_exe);
-            cmd.arg("gui")
+            cmd.arg(if tray_only { "tray" } else { "gui" })
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -128,7 +131,11 @@ fn launch_gui(prefer_gui_binary: bool) -> Result<()> {
         }
     }
     let _ = prefer_gui_binary;
-    gui::run()
+    if tray_only {
+        gui::run_tray()
+    } else {
+        gui::run()
+    }
 }
 
 fn pool_runtime() -> Result<tokio::runtime::Runtime> {

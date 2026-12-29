@@ -36,7 +36,7 @@ impl PoolControl {
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, transferring: bool) {
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
         let result = match self.task.poll_state() {
             PollState::Ready(result) => Some(result),
             PollState::Closed => Some(Err(anyhow::anyhow!("Pool check interrupted"))),
@@ -58,9 +58,22 @@ impl PoolControl {
         }
         let interval = Duration::from_secs(if self.error.is_some() { 5 } else { 1 });
         if !self.task.is_running() && self.refreshed.is_none_or(|t| t.elapsed() >= interval) {
-            self.start(ui.ctx(), Action::Refresh);
+            self.start(ctx, Action::Refresh);
         }
-        ui.ctx().request_repaint_after(interval);
+        ctx.request_repaint_after(interval);
+    }
+
+    pub(super) fn tray_state(&self) -> super::tray::MenuState {
+        super::tray::MenuState::new(self.status.as_ref(), self.saving, self.error.is_some())
+    }
+
+    pub(super) fn set_from_tray(&mut self, ctx: &egui::Context, enabled: bool) {
+        if !self.saving && self.status.as_ref().is_some_and(|s| s.enabled != enabled) {
+            self.start(ctx, Action::Set(enabled));
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, transferring: bool) {
         if let Some(error) = &self.error {
             ui.colored_label(theme::RED, error);
         }

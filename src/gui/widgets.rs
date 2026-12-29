@@ -13,6 +13,9 @@ use super::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Network,
+    Frames,
+    Timeline,
     Monitor,
     Terminal,
     Laptop,
@@ -61,6 +64,26 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         painter.circle_stroke(at(x, y), r * unit, stroke);
     };
     match icon {
+        Icon::Network => {
+            boxed(1.0, 9.0, 6.0, 6.0);
+            boxed(16.0, 2.0, 6.0, 6.0);
+            boxed(16.0, 16.0, 6.0, 6.0);
+            path(&[(7.0, 12.0), (11.0, 12.0)]);
+            path(&[(16.0, 5.0), (11.0, 5.0), (11.0, 19.0), (16.0, 19.0)]);
+        }
+        Icon::Frames => {
+            for x in [2.0, 13.0] {
+                for y in [2.0, 13.0] {
+                    boxed(x, y, 8.0, 8.0);
+                }
+            }
+        }
+        Icon::Timeline => {
+            path(&[(2.0, 3.0), (2.0, 21.0), (22.0, 21.0)]);
+            path(&[(6.0, 5.0), (14.0, 5.0)]);
+            path(&[(11.0, 10.0), (21.0, 10.0)]);
+            path(&[(6.0, 15.0), (11.0, 15.0)]);
+        }
         Icon::Terminal => {
             path(&[(4.0, 6.0), (10.0, 12.0), (4.0, 18.0)]);
             path(&[(13.0, 18.0), (21.0, 18.0)]);

@@ -6,9 +6,10 @@ mod pool_control;
 mod renders;
 mod task;
 mod theme;
+mod tray;
 mod widgets;
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anyhow::Result;
 use eframe::egui::{self, CornerRadius, RichText, Stroke, vec2};
@@ -21,19 +22,22 @@ pub fn display_configured() -> bool {
 }
 
 pub fn run() -> Result<()> {
-    let options = eframe::NativeOptions {
+    tray::run(true)
+}
+
+pub fn run_tray() -> Result<()> {
+    tray::run(false)
+}
+
+fn window_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Render Link")
+            .with_icon(tray::icon())
             .with_inner_size([1040.0, 700.0])
             .with_min_inner_size([640.0, 460.0]),
         ..Default::default()
-    };
-    eframe::run_native(
-        "Render Link",
-        options,
-        Box::new(|cc| Ok(Box::new(Gui::new(cc)?))),
-    )
-    .map_err(|e| anyhow::anyhow!("could not open Render Link window: {e}"))
+    }
 }
 
 pub(crate) struct Gui {
@@ -41,11 +45,11 @@ pub(crate) struct Gui {
     local_name: String,
     guard_port: u16,
     renders: renders::RendersView,
-    pool_control: pool_control::PoolControl,
+    desktop: Rc<RefCell<tray::Desktop>>,
 }
 
 impl Gui {
-    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
+    fn new(cc: &eframe::CreationContext<'_>, desktop: Rc<RefCell<tray::Desktop>>) -> Result<Self> {
         theme::apply(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -57,8 +61,8 @@ impl Gui {
             rt,
             local_name: crate::util::local_hostname(),
             guard_port: crate::pool::guard::DEFAULT_GUARD_PORT,
-            renders: renders::RendersView::default(),
-            pool_control: pool_control::PoolControl::default(),
+            renders: renders::RendersView::load(cc.storage),
+            desktop,
         })
     }
 
@@ -68,6 +72,20 @@ impl Gui {
 }
 
 impl eframe::App for Gui {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.renders.save(storage);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.renders.keep_tray() {
+            self.desktop.borrow_mut().quit = true;
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.desktop.borrow_mut().monitor_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let active_count = self.renders.active_badge_count();
 
@@ -93,7 +111,7 @@ impl eframe::App for Gui {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            self.pool_control.show(ui, false);
+                            self.desktop.borrow_mut().pool.show(ui, false);
                         });
                     });
                 });

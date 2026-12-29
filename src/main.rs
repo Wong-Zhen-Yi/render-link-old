@@ -2,12 +2,14 @@
 
 #[cfg(windows)]
 fn attach_console_for_cli() {
-    // Only attach when invoked with non-GUI CLI arguments; double-clicking
-    // `render-link.exe` or running `render-link gui` stays purely windowed.
+    // Double-clicking the app or starting its GUI or tray needs no console.
     let mut args = std::env::args_os().skip(1);
     let wants_gui = match args.next() {
         None => true,
-        Some(first) => first.eq_ignore_ascii_case("gui") && args.next().is_none(),
+        Some(first) => {
+            (first.eq_ignore_ascii_case("gui") || first.eq_ignore_ascii_case("tray"))
+                && args.next().is_none()
+        }
     };
     if !wants_gui {
         // SAFETY: AttachConsole is a standard Win32 call taking a process ID.
