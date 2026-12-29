@@ -20,8 +20,22 @@ pub struct Staged {
     version: String,
 }
 
+fn resolve_exe(exe: PathBuf) -> PathBuf {
+    if exe
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        fs::canonicalize(&exe)
+            .map(crate::util::simplify)
+            .unwrap_or(exe)
+    } else {
+        exe
+    }
+}
+
 impl Staged {
     pub(super) fn new(exe: PathBuf, version: &str) -> Result<Self> {
+        let exe = resolve_exe(exe);
         let bin = exe.parent().context("Missing install directory")?;
         ensure!(
             PROGRAMS.iter().any(|p| exe == bin.join(filename(p))),
@@ -148,7 +162,7 @@ pub struct InstalledUpdate {
 
 impl InstalledUpdate {
     pub fn new() -> Result<Self> {
-        let exe = std::env::current_exe()?;
+        let exe = resolve_exe(std::env::current_exe()?);
         let initial = fs::read_to_string(exe.with_file_name(MARKER)).ok();
         Ok(Self { exe, initial })
     }
@@ -213,6 +227,36 @@ mod tests {
             assert_eq!(fs::read(bin.path().join(filename(p)))?, b"old");
         }
         assert!(!bin.path().join(MARKER).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_executable_updates_its_canonical_install_dir() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let real_bin = tempfile::tempdir()?;
+        let link_bin = tempfile::tempdir()?;
+        for p in PROGRAMS {
+            let target = real_bin.path().join(filename(p));
+            fs::write(&target, b"old")?;
+            symlink(&target, link_bin.path().join(filename(p)))?;
+        }
+        let staged = Staged::new(link_bin.path().join(filename("rl")), "1.2.3")?;
+        for p in PROGRAMS {
+            fs::write(staged.dir.path().join(filename(p)), b"new")?;
+        }
+        let gate = tempfile::tempfile()?;
+        gate.lock()?;
+        assert_eq!(
+            staged.commit(gate)?,
+            fs::canonicalize(real_bin.path().join(filename("rl")))?
+        );
+        for p in PROGRAMS {
+            assert_eq!(fs::read(real_bin.path().join(filename(p)))?, b"new");
+            assert_eq!(fs::read(link_bin.path().join(filename(p)))?, b"new");
+        }
+        assert_eq!(fs::read_to_string(real_bin.path().join(MARKER))?, "1.2.3");
         Ok(())
     }
 }
