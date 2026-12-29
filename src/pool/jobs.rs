@@ -1234,6 +1234,7 @@ fn parse_remote_job(worker_name: &str, v: &Value, default_status: &str) -> JobRe
 pub async fn list_jobs(cfg: &PoolConfig, limit: usize) -> Result<JobsReport> {
     let limit = limit.clamp(1, 100);
     let (mut active, mut recent) = read_local_runs(limit);
+    merge_local_guard_jobs(&mut active, &super::guard::local_snapshot(), "local");
 
     for worker in cfg
         .workers
@@ -1446,6 +1447,70 @@ fn read_local_submit_records(limit: usize) -> Vec<SubmitRecord> {
         .filter(|rec| seen.insert(rec.run_id.clone()))
         .take(limit.clamp(16, 80))
         .collect()
+}
+
+/// Merges live foreground (`rl run` / `cl pool run`) and waiting jobs reported
+/// by the local load guard into `active`, skipping any `run_id` already present
+/// from detached `pool-runs` state files.
+fn merge_local_guard_jobs(
+    active: &mut Vec<JobRecord>,
+    snap: &super::guard::GuardSnapshot,
+    target: &str,
+) {
+    let mut seen: std::collections::HashSet<String> =
+        active.iter().map(|r| r.run_id.clone()).collect();
+    for j in &snap.running {
+        if !seen.insert(j.run_id.clone()) {
+            continue;
+        }
+        active.push(JobRecord {
+            label: Some(j.job.clone()),
+            run_id: j.run_id.clone(),
+            job: j.job.clone(),
+            target: target.to_owned(),
+            status: j.status.clone(),
+            kind: Some(j.kind.clone()),
+            lane: Some(j.lane.clone()),
+            pid: Some(j.pid),
+            exit_code: None,
+            started_ms: j.started_ms,
+            finished_ms: None,
+            log_file: None,
+            owner: (!j.owner.is_empty()).then(|| j.owner.clone()),
+            cmd: None,
+            queued_ms: j.started_ms,
+            error: None,
+            out_dir: None,
+            out_files: Vec::new(),
+            markdown_images: Vec::new(),
+        });
+    }
+    for w in &snap.waiting {
+        if !seen.insert(w.run_id.clone()) {
+            continue;
+        }
+        active.push(JobRecord {
+            label: Some(w.job.clone()),
+            run_id: w.run_id.clone(),
+            job: w.job.clone(),
+            target: target.to_owned(),
+            status: "queued".to_owned(),
+            kind: Some(w.kind.clone()),
+            lane: Some(w.lane.clone()),
+            pid: None,
+            exit_code: None,
+            started_ms: None,
+            finished_ms: None,
+            log_file: None,
+            owner: (!w.owner.is_empty()).then(|| w.owner.clone()),
+            cmd: None,
+            queued_ms: Some(w.queued_ms),
+            error: None,
+            out_dir: None,
+            out_files: Vec::new(),
+            markdown_images: Vec::new(),
+        });
+    }
 }
 
 /// Fast, purely local snapshot of pool runs on this computer: detached local
