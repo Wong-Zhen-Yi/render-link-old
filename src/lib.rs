@@ -1,6 +1,7 @@
 //! Render Link: multi-machine render offload, compute pool scheduler, load guard,
 //! MCP server, and desktop monitor across Linux, Windows, and macOS.
 
+mod cli;
 pub mod gui;
 pub mod mcp;
 pub mod pool;
@@ -24,27 +25,53 @@ pub const COMMAND: &str = "rl";
 #[derive(Parser)]
 #[command(
     name = COMMAND,
+    bin_name = COMMAND,
     version = env!("CARGO_PKG_VERSION"),
-    about = "Multi-machine render offload, compute pool scheduler, load guard, and desktop monitor"
+    about = "Run render and compute jobs across your computers. Run without a command to open Render Link",
+    after_help = "Examples:\n  rl devices\n  rl run local ffmpeg -version\n  rl submit --job preview --sync-in ./scene auto blender -b {in}/scene.blend -f 1\n  rl jobs --json"
 )]
 struct Cli {
+    /// Skip the startup update check for this launch. RENDER_LINK_SKIP_CHECKS=1 does the same.
+    #[arg(long)]
+    skip_checks: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the Render Link desktop window.
-    Gui,
-    /// Start Render Link in the system tray with the monitor closed.
+    /// Check Render Link, Computer Link and load guards across the pool.
+    Health {
+        #[arg(long, default_value_t = pool::guard::DEFAULT_GUARD_PORT)]
+        port: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open the app window or bring the open one forward.
+    Gui {
+        /// Keep the desktop attached to this terminal and show its logs.
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Close and reopen the desktop without stopping the guard or jobs.
+    Restart,
+    /// Install the latest signed release when local jobs are idle.
+    Update {
+        /// Check for a newer signed version without installing it.
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start in the system tray with the monitor closed.
     Tray,
-    /// Run the background load-guard daemon and HTTP snapshot server on this computer.
+    /// Run the load guard and serve resource snapshots on this computer.
     Guard {
         /// TCP port for read-only load-guard JSON snapshots (GET /guard).
         #[arg(long, default_value_t = pool::guard::DEFAULT_GUARD_PORT)]
         port: u16,
     },
-    /// Serve Render Link's compute-pool tools to coding agents over MCP stdio.
+    /// Serve Render Link tools to coding agents over MCP on stdin and stdout.
     Mcp,
     /// Backwards-compatible alias for `rl <subcommand>` (matches `cl pool ...`).
     #[command(hide = true)]
@@ -95,16 +122,14 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
         println!();
         return Ok(());
     }
-    let Some(command) = cli.command else {
-        return launch_gui(prefer_gui_binary, false);
-    };
-    dispatch(command, prefer_gui_binary)
-}
-
-fn dispatch(command: Command, prefer_gui_binary: bool) -> Result<()> {
-    match command {
-        Command::Gui => launch_gui(prefer_gui_binary, false),
-        Command::Tray => launch_gui(prefer_gui_binary, true),
+    let skip_checks =
+        cli.skip_checks || std::env::var_os("RENDER_LINK_SKIP_CHECKS").is_some_and(|v| v == "1");
+    match cli.command.unwrap_or(Command::Gui { foreground: false }) {
+        launch @ (Command::Gui { .. } | Command::Tray | Command::Restart) => {
+            launch_gui(launch, prefer_gui_binary, skip_checks)
+        }
+        Command::Health { port, json } => pool_runtime()?.block_on(cli::health(port, json)),
+        Command::Update { check, json } => cli::update(check, json),
         Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         Command::Pool { command } | Command::Direct(command) => {
@@ -114,29 +139,48 @@ fn dispatch(command: Command, prefer_gui_binary: bool) -> Result<()> {
     }
 }
 
-fn launch_gui(prefer_gui_binary: bool, tray_only: bool) -> Result<()> {
-    #[cfg(windows)]
-    if prefer_gui_binary
-        && let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let gui_exe = dir.join(format!("{PROGRAM}.exe"));
-        if gui_exe.is_file() && gui_exe != exe {
-            let mut cmd = std::process::Command::new(&gui_exe);
-            cmd.arg(if tray_only { "tray" } else { "gui" })
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            util::spawn_detached_hidden(&mut cmd)?;
-            return Ok(());
+fn launch_gui(launch: Command, prefer_gui_binary: bool, skip_checks: bool) -> Result<()> {
+    use std::{io::IsTerminal, process::Stdio};
+
+    let foreground = matches!(launch, Command::Gui { foreground: true });
+    let restart = matches!(launch, Command::Restart);
+    let tray = matches!(launch, Command::Tray);
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        gui::display_configured(),
+        "No graphical session found. Run rl --help for terminal commands."
+    );
+    let terminal = std::io::stdin().is_terminal() || std::io::stderr().is_terminal();
+    let console = cfg!(windows) && prefer_gui_binary;
+    if !foreground && (restart || console || (terminal && !tray)) {
+        let mut exe = std::env::current_exe()?;
+        if console {
+            let desktop = exe.with_file_name("render-link.exe");
+            if desktop.is_file() {
+                exe = desktop;
+            } else if tray {
+                return gui::start(true, skip_checks);
+            }
         }
+        if restart {
+            gui::close_for_restart()?;
+        }
+        let mut cmd = std::process::Command::new(exe);
+        if skip_checks {
+            cmd.arg("--skip-checks");
+        }
+        if tray {
+            cmd.arg("tray");
+        } else {
+            cmd.args(["gui", "--foreground"]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = util::spawn_detached_hidden(&mut cmd)?;
+        return gui::wait_for_desktop(&mut child);
     }
-    let _ = prefer_gui_binary;
-    if tray_only {
-        gui::run_tray()
-    } else {
-        gui::run()
-    }
+    gui::start(tray, skip_checks)
 }
 
 fn pool_runtime() -> Result<tokio::runtime::Runtime> {
@@ -146,4 +190,64 @@ fn pool_runtime() -> Result<tokio::runtime::Runtime> {
         .thread_keep_alive(std::time::Duration::from_secs(10))
         .enable_all()
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_args(args: &[&str]) -> pool::PoolRunArgs {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let cmd = match cli.command.unwrap() {
+            Command::Direct(command) | Command::Pool { command } => command,
+            _ => panic!("expected a pool command"),
+        };
+        match cmd {
+            pool::PoolCommand::Run(args) | pool::PoolCommand::Submit(args) => args,
+            _ => panic!("expected run or submit"),
+        }
+    }
+
+    #[test]
+    fn computer_link_syntax_forwards_child_options() {
+        for action in ["run", "submit"] {
+            let args = run_args(&[
+                "rl", action, "--job", "preview", "room-pc", "tool", "--json", "--target", "test",
+                "--", "-x",
+            ]);
+            assert_eq!(args.device.as_deref(), Some("room-pc"));
+            assert_eq!(args.job.as_deref(), Some("preview"));
+            assert!(!args.json);
+            assert_eq!(
+                args.command,
+                ["tool", "--json", "--target", "test", "--", "-x"]
+            );
+            assert!(Cli::try_parse_from(["rl", action, "room-pc"]).is_err());
+            assert!(
+                Cli::try_parse_from(["rl", action, "--target", "local", "room-pc", "tool"])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_separator_preserves_legacy_commands_and_defaults() {
+        let args = run_args(&[
+            "render-link",
+            "pool",
+            "run",
+            "--target",
+            "local",
+            "--",
+            "room-pc",
+            "--help",
+        ]);
+        assert_eq!(args.device, None);
+        assert_eq!(args.target, "local");
+        assert_eq!(args.command, ["room-pc", "--help"]);
+        let args = run_args(&["rl", "submit", "--", "tool", "--json"]);
+        assert_eq!(args.device, None);
+        assert_eq!(args.target, "auto");
+        assert_eq!(args.command, ["tool", "--json"]);
+    }
 }

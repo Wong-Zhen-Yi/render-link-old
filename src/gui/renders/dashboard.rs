@@ -176,6 +176,11 @@ impl RendersView {
                 count + 1
             ));
         });
+        if let Some(join) = &self.latest_join
+            && now_ms().saturating_sub(join.observed_ms) < 60_000
+        {
+            ui.colored_label(theme::GREEN, join.message());
+        }
         ui.add_space(4.0);
         let height = (count.max(1) as f32 * 134.0 + 20.0).max(205.0);
         let (canvas, _) =

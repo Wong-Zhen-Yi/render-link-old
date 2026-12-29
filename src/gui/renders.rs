@@ -176,6 +176,7 @@ struct DetectedProcessItem {
 
 struct FastSnapshot {
     peers: Vec<dashboard::Peer>,
+    latest_join: Option<crate::pool::membership::Join>,
     config_error: Option<String>,
     guards: HashMap<String, GuardSnapshot>,
     local_jobs: JobsReport,
@@ -294,6 +295,7 @@ pub(super) struct RendersView {
     workspace: workspace::Workspace,
     preferences: Preferences,
     peers: Vec<dashboard::Peer>,
+    latest_join: Option<crate::pool::membership::Join>,
     config_error: Option<String>,
     selected_node: Option<String>,
     selected_run: Option<String>,
@@ -333,6 +335,7 @@ impl Default for RendersView {
             workspace: workspace::Workspace::default(),
             preferences: Preferences::default(),
             peers: Vec::new(),
+            latest_join: None,
             config_error: None,
             selected_node: None,
             selected_run: None,
@@ -397,6 +400,7 @@ impl Gui {
             self.renders.guards = snap.guards;
             self.renders.local_jobs = snap.local_jobs;
             self.renders.peers = snap.peers;
+            self.renders.latest_join = snap.latest_join;
             self.renders.config_error = snap.config_error;
             // A render can overwrite an existing path or finish a partial file.
             // Retry failed previews and invalidate changed thumbnails on refresh.
@@ -617,6 +621,9 @@ impl Gui {
             peers.sort_by(|a, b| a.device.cmp(&b.device));
 
             FastSnapshot {
+                latest_join: crate::pool::membership::changes(None)
+                    .ok()
+                    .and_then(|mut c| c.joins.pop()),
                 peers,
                 config_error,
                 guards,
@@ -2559,6 +2566,7 @@ mod tests {
     pub(super) fn sample_guard(node: &str) -> GuardSnapshot {
         GuardSnapshot {
             pool_enabled: Some(true),
+            pool_generation: Some(0),
             node: node.into(),
             os: "windows".into(),
             cpu_count: 16,

@@ -8,6 +8,7 @@ pub mod dag;
 pub mod exec;
 pub mod guard;
 pub mod jobs;
+pub(crate) mod membership;
 pub mod participation;
 
 use std::collections::HashMap;
@@ -988,13 +989,15 @@ fn hint_for(hints: &HashMap<String, DeviceSurveyHint>, worker: &WorkerConfig) ->
 }
 
 async fn query_cl_devices() -> Option<Vec<DeviceEntry>> {
+    survey_devices(std::time::Duration::from_secs(5)).await
+}
+
+async fn survey_devices(timeout: std::time::Duration) -> Option<Vec<DeviceEntry>> {
     let cl = current_exe_or_cl();
     let mut cmd = Command::new(&cl);
     hide_window(&mut cmd);
     cmd.args(["devices", "--json"]).stdin(Stdio::null());
-    let out = run_command_output(&mut cmd, Some(std::time::Duration::from_secs(5)))
-        .await
-        .ok()?;
+    let out = run_command_output(&mut cmd, Some(timeout)).await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1119,7 +1122,22 @@ async fn gather_for(cfg: &PoolConfig, tool: Option<&'static str>, via: Route) ->
 
 #[derive(Subcommand)]
 pub enum PoolCommand {
-    /// Read or change this computer's participation, even when offline.
+    /// List computers in the pool and their availability.
+    Devices {
+        /// Print JSON instead of a table, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search recent local job records by name, computer, owner or result.
+    History {
+        query: Option<String>,
+        /// Maximum number of matches from the last 100 records.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join or leave the compute pool, or show the current setting.
     Participation {
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
@@ -1130,24 +1148,42 @@ pub enum PoolCommand {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Show all machines in the compute pool (CPU, RAM, GPU/VRAM, slots, mount, active jobs).
+    /// Show detailed resources, load guards and active jobs across the pool.
     Status {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Run any command on the best machine (`auto`, `local`, or a peer name).
+    /// Run a command on a computer and return its exit code.
+    ///
+    /// Put Render Link options before the device. Use auto to choose a computer.
+    /// The original form with --target DEVICE -- COMMAND also works.
+    #[command(
+        allow_missing_positional = true,
+        after_help = "Examples:
+  rl run local ffmpeg -version
+  rl run --via lan room-pc blender --version
+  rl run --target local -- cargo test"
+    )]
     Run(PoolRunArgs),
-    /// Submit a detached async command to `auto`, `local`, or a peer (returns immediately with a `run_id`).
+    /// Start a job in the background and print its run ID.
+    ///
+    /// Put Render Link options before the device. Use rl logs and rl wait
+    /// with the returned ID. The --target DEVICE -- COMMAND form also works.
+    #[command(
+        allow_missing_positional = true,
+        after_help = "Example:
+  rl submit --job preview --sync-in ./scene auto blender -b {in}/scene.blend -f 1"
+    )]
     Submit(PoolRunArgs),
-    /// List active and recent detached pool jobs across local and remote workers.
+    /// List active and recent jobs across the pool.
     Jobs {
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
         json: bool,
     },
-    /// Show recent log output for a detached pool `run_id`.
+    /// Show recent log output for a job.
     Logs {
         run_id: String,
         #[arg(long)]
@@ -1157,9 +1193,9 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Wait for a detached pool `run_id` to finish and pull `{out}` into `--out`
-    /// (or the folder given to `submit`). Results of a failed job are pulled too.
-    /// Run it as a background command to be told when the job ends.
+    /// Wait for a job to finish and retrieve its outputs.
+    ///
+    /// Results go to --out or the folder given to submit, even if the job fails.
     Wait {
         run_id: String,
         #[arg(long)]
@@ -1176,15 +1212,15 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a running, waiting or queued job by `run_id`, or by `--job` name when
-    /// only one live run has that name (exit code 2 lists them otherwise).
+    /// Cancel a job by run ID or unique job name.
+    ///
+    /// If several live jobs share the same name, list them and return exit code 2.
     Cancel {
         target: String,
         #[arg(long)]
         json: bool,
     },
-    /// Wait quietly for a load-guard alert on either PC (low RAM, paused job,
-    /// unlocked external heavy processes, or queue backlog) without polling.
+    /// Wait for a memory, queue or load-guard alert.
     Watch {
         /// Maximum seconds to wait before returning.
         #[arg(long, default_value_t = 600)]
@@ -1196,12 +1232,17 @@ pub enum PoolCommand {
     /// Internal entrypoint used to supervise a detached local job.
     #[command(hide = true)]
     RunDetached { spec: PathBuf },
-    /// Dynamic work-stealing fan-out over items, files, globs, or numeric ranges across all pool machines (not for Blender jobs; delegate single Blender jobs with `run` or `submit`).
+    /// Split a command across items, files or numeric ranges.
+    ///
+    /// Use run or submit for individual Blender jobs.
     Map(PoolMapArgs),
-    /// Execute a multi-stage parallel DAG pipeline JSON across all pool machines.
+    /// Run a multi-stage pipeline from a JSON file.
     Pipeline(PoolPipelineArgs),
-    /// Inspect or update pool configuration (`~/.config/render-link/pool.json`).
+    /// Check or change the pool configuration.
     Config {
+        /// Validate the pool configuration without changing it.
+        #[arg(long, conflicts_with_all = ["include", "exclude"])]
+        check: bool,
         /// Exclude a device name from pool scheduling.
         #[arg(long)]
         exclude: Option<String>,
@@ -1216,7 +1257,7 @@ pub enum PoolCommand {
 
 #[derive(ClapArgs, Clone)]
 pub struct PoolRunArgs {
-    /// Target machine: auto (default), local, or a peer name (e.g. room-pc).
+    /// Alternative to DEVICE. Follow the options with -- COMMAND.
     #[arg(long, default_value = "auto")]
     pub target: String,
     /// Network route for remote execution and sync: auto, lan, or tailscale.
@@ -1308,8 +1349,13 @@ pub struct PoolRunArgs {
     /// Output machine-readable JSON report.
     #[arg(long)]
     pub json: bool,
-    /// Command and arguments (put after `--`).
-    #[arg(required = true, last = true)]
+    /// Pool computer name, local or auto. Use -- to omit this argument.
+    // An explicit separator skips DEVICE. Its terminator also prevents
+    // clap from interpreting a lone device as an auto-routed executable.
+    #[arg(value_terminator = "--", conflicts_with = "target")]
+    pub device: Option<String>,
+    /// Program and its arguments, passed through unchanged.
+    #[arg(required = true, trailing_var_arg = true)]
     pub command: Vec<String>,
 }
 
@@ -1460,6 +1506,10 @@ pub async fn main(command: PoolCommand) -> Result<i32> {
             })?;
             Ok(child.wait().await?.code().unwrap_or(1))
         }
+        PoolCommand::Devices { json } => crate::cli::devices(json).await,
+        PoolCommand::History { query, limit, json } => {
+            crate::cli::history(query.as_deref(), limit, json)
+        }
         PoolCommand::Status { json } => cmd_status(json).await,
         PoolCommand::Run(args) => cmd_run(args).await,
         PoolCommand::Submit(args) => cmd_submit(args).await,
@@ -1496,6 +1546,10 @@ pub async fn main(command: PoolCommand) -> Result<i32> {
         PoolCommand::Map(args) => cmd_map(args).await,
         PoolCommand::Pipeline(args) => cmd_pipeline(args).await,
         PoolCommand::Config {
+            check: true, json, ..
+        } => crate::cli::check_config(json),
+        PoolCommand::Config {
+            check: false,
             exclude,
             include,
             json,
@@ -1648,7 +1702,7 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
     let cfg = PoolConfig::load()?;
     let env = parse_env_pairs(&args.env)?;
     let opts = exec::RunOptions {
-        target: args.target,
+        target: args.device.unwrap_or(args.target),
         via: args.via,
         job: args.job,
         sync_in: args.sync_in,
@@ -1716,7 +1770,7 @@ async fn cmd_submit(args: PoolRunArgs) -> Result<i32> {
     let cfg = PoolConfig::load()?;
     let env = parse_env_pairs(&args.env)?;
     let opts = exec::RunOptions {
-        target: args.target,
+        target: args.device.unwrap_or(args.target),
         via: args.via,
         job: args.job,
         sync_in: args.sync_in,

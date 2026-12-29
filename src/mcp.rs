@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::pool;
+use crate::pool::{self, membership};
 use crate::util::Route;
 
 pub const NAME: &str = "render-link";
@@ -33,7 +34,8 @@ const INSTRUCTIONS: &str = "Render Link schedules heavy commands (renders, bakes
 builds, test runs, sweeps) across your computers behind shared CPU/GPU locks and a RAM/VRAM load \
 guard, using Computer Link (`cl`) for fast LAN/Tailscale transport. \
 Call `pool_status` first for a one-shot overview of machines, RAM, GPU/VRAM, locks, shared mount, \
-and active jobs. \
+active jobs, and recent pool joins. Use `pool_joins` with `after` set to `join_cursor` and a positive `timeout_seconds` to wait for new participants. \
+A join does not grant access or guarantee capacity. Check `pool_status` before scheduling. \
 For anything longer than ~20 s: `pool_submit` with `out` set to a local folder, then run the \
 returned `wait_command` (`rl wait <run_id> --json`) as a background shell command. \
 It ends when the job does, which notifies the agent, and prints absolute result paths plus ready \
@@ -53,6 +55,9 @@ pub fn main() -> Result<()> {
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
     let mut runtime: Option<tokio::runtime::Runtime> = None;
     let running = Running::default();
+    let notices = Arc::new(AtomicBool::new(true));
+    let mut awaiting_initialized = false;
+    let mut listener: Option<tokio::task::JoinHandle<()>> = None;
     log::debug!("Render Link MCP server ready on stdin and stdout");
     for line in std::io::stdin().lock().lines() {
         let line = line.context("could not read from the MCP client")?;
@@ -70,16 +75,29 @@ pub fn main() -> Result<()> {
             }
         };
         let method = message.get("method").and_then(Value::as_str);
+        let initialized = awaiting_initialized
+            && method == Some("notifications/initialized")
+            && message.get("id").is_none();
         if method == Some("notifications/cancelled") {
             let id = message["params"]["requestId"].to_string();
             if let Some(cancel) = lock(&running).remove(&id) {
                 let _ = cancel.send(());
             }
-        } else if method == Some("tools/call") {
+        } else if initialized || method == Some("tools/call") {
             let rt = match runtime.as_ref() {
                 Some(rt) => rt,
-                None => runtime.insert(mcp_runtime()?),
+                None => {
+                    let rt = runtime.insert(mcp_runtime()?);
+                    rt.spawn(membership::monitor());
+                    rt
+                }
             };
+            if initialized {
+                awaiting_initialized = false;
+                let cursor = membership::changes(None).ok().map(|c| c.cursor);
+                listener = Some(rt.spawn(join_notices(out.clone(), notices.clone(), cursor)));
+                continue;
+            }
             let (out, running) = (out.clone(), running.clone());
             let id = message["id"].to_string();
             let (cancel, cancelled) = oneshot::channel();
@@ -89,6 +107,27 @@ pub fn main() -> Result<()> {
                 lock(&running).remove(&id);
             });
         } else if let Some(reply) = handle_sync(&message) {
+            if reply.get("result").is_some() {
+                match method {
+                    Some("initialize") => {
+                        if let Some(task) = listener.take() {
+                            task.abort();
+                        }
+                        notices.store(true, Ordering::Relaxed);
+                        awaiting_initialized = true;
+                    }
+                    Some("logging/setLevel") => {
+                        notices.store(
+                            matches!(
+                                message["params"]["level"].as_str(),
+                                Some("debug" | "info" | "notice")
+                            ),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             send(&out, &reply);
         }
     }
@@ -99,6 +138,31 @@ pub fn main() -> Result<()> {
         rt.shutdown_timeout(Duration::from_millis(200));
     }
     Ok(())
+}
+
+async fn join_notices(out: Out, notices: Arc<AtomicBool>, mut cursor: Option<u64>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Ok(changes) = membership::changes(cursor) else {
+            continue;
+        };
+        if cursor.is_some() && notices.load(Ordering::Relaxed) {
+            for join in changes.joins {
+                send(
+                    &out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {
+                            "level": "notice", "logger": "render-link.pool",
+                            "data": { "event": "pool_joined", "message": join.message(), "join": join }
+                        }
+                    }),
+                );
+            }
+        }
+        cursor = Some(changes.cursor);
+    }
 }
 
 fn mcp_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -196,10 +260,17 @@ fn parse_message(message: &Value) -> ParsedMessage<'_> {
     let result = match method {
         "server/discover" => Ok(json!({
             "supportedVersions": supported_versions(),
-            "capabilities": capabilities(),
+            "capabilities": { "tools": {} },
             "instructions": INSTRUCTIONS,
         })),
         "initialize" if !stateless => Ok(initialize(params)),
+        "logging/setLevel" if !stateless => match params["level"].as_str() {
+            Some(
+                "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert"
+                | "emergency",
+            ) => Ok(json!({})),
+            _ => Err((INVALID_PARAMS, "invalid logging level".to_string())),
+        },
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
         "resources/list" => Ok(json!({ "resources": [] })),
@@ -270,10 +341,6 @@ fn server_info() -> Value {
     })
 }
 
-fn capabilities() -> Value {
-    json!({ "tools": {} })
-}
-
 fn initialize(params: &Value) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = requested
@@ -281,7 +348,7 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(LEGACY_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": capabilities(),
+        "capabilities": { "tools": {}, "logging": {} },
         "serverInfo": server_info(),
         "instructions": INSTRUCTIONS,
     })
@@ -312,8 +379,21 @@ fn tools() -> Value {
             "description": "One-shot overview of this computer and all enabled compute pool peers: \
                 CPU threads, free/effective/reserved RAM, GPU/VRAM, load-guard state, running/waiting \
                 jobs with owner & priority, grouped non-pool heavy processes (report-only), shared \
-                mount path, and excluded devices.",
+                mount path, excluded devices, and recent pool joins with a cursor for pool_joins.",
             "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "pool_joins",
+            "title": "Check or wait for render pool joins",
+            "description": "Returns the last 32 observed joins on this computer. Pass the returned cursor as after to get only newer events, optionally waiting up to timeout_seconds. A history_gap means refresh pool_status. Unconfigured peers cannot be scheduled here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after": { "type": "integer", "minimum": 0 },
+                    "timeout_seconds": { "type": "integer", "minimum": 0, "maximum": 540, "default": 0 }
+                }
+            },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         }),
         json!({
@@ -543,6 +623,7 @@ async fn call(params: &Value) -> std::result::Result<Value, (i64, String)> {
     };
     let outcome = match name {
         "pool_status" => with(args, pool_status_tool).await,
+        "pool_joins" => with(args, pool_joins_tool).await,
         "pool_watch" => with(args, pool_watch_tool).await,
         "pool_run" => with(args, pool_run_tool).await,
         "pool_submit" => with(args, pool_submit_tool).await,
@@ -769,7 +850,36 @@ struct PoolPipelineToolArgs {
 async fn pool_status_tool(_args: NoArgs) -> Result<Reply> {
     let cfg = pool::PoolConfig::load()?;
     let status = pool::gather_status(&cfg).await;
-    Reply::json(&status, false)
+    if let Err(e) = membership::record_workers(&status) {
+        log::warn!("Could not record worker participation: {e:#}");
+    }
+    let mut result = serde_json::to_value(status)?;
+    if let Ok(mut changes) = membership::changes(None) {
+        changes.joins = changes.joins.into_iter().rev().take(3).collect();
+        result["recent_joins"] = json!(changes.joins);
+        result["join_cursor"] = json!(changes.cursor);
+    }
+    Reply::json(&result, false)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolJoinsToolArgs {
+    after: Option<u64>,
+    #[serde(default)]
+    timeout_seconds: u64,
+}
+
+async fn pool_joins_tool(args: PoolJoinsToolArgs) -> Result<Reply> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout_seconds.min(540));
+    loop {
+        let changes = membership::changes(args.after)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if changes.history_gap || !changes.joins.is_empty() || remaining.is_zero() {
+            return Reply::json(&changes, false);
+        }
+        tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+    }
 }
 
 async fn pool_watch_tool(args: PoolWatchToolArgs) -> Result<Reply> {
@@ -1000,6 +1110,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "render-link");
+        assert_eq!(init["result"]["capabilities"]["logging"], json!({}));
 
         let list = handle_sync(&json!({
             "jsonrpc": "2.0",
@@ -1016,6 +1127,7 @@ mod tests {
             .collect();
         for expected in [
             "pool_status",
+            "pool_joins",
             "pool_watch",
             "pool_run",
             "pool_submit",

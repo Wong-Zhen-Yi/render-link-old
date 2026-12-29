@@ -72,6 +72,14 @@ impl Staged {
 
     pub fn commit(self, _gate: File) -> Result<PathBuf> {
         let bin = self.exe.parent().unwrap();
+        // Both the desktop and the CLI can stage an update. Under the
+        // admission lock, reject a second install or a stale downgrade.
+        if let Ok(installed) = fs::read_to_string(bin.join(MARKER)) {
+            ensure!(
+                semver::Version::parse(&installed)? < semver::Version::parse(&self.version)?,
+                "Another updater already installed version {installed}"
+            );
+        }
         let mut backups = Vec::new();
         let mut swap = || -> Result<()> {
             for program in PROGRAMS {
@@ -131,14 +139,14 @@ pub fn restart(exe: &Path, args: &[&str]) -> Result<()> {
     }
 }
 
-// Watch only the completion marker next to the running guard. A guard from
-// another install, or a computer without a running guard, is left alone.
-pub struct GuardUpdate {
+// Watch the completion marker next to this process. A CLI update can
+// replace a running desktop or guard without touching other installations.
+pub struct InstalledUpdate {
     pub exe: PathBuf,
     initial: Option<String>,
 }
 
-impl GuardUpdate {
+impl InstalledUpdate {
     pub fn new() -> Result<Self> {
         let exe = std::env::current_exe()?;
         let initial = fs::read_to_string(exe.with_file_name(MARKER)).ok();
@@ -182,6 +190,17 @@ mod tests {
             assert_eq!(fs::read(bin.path().join(filename(p)))?, b"new");
         }
         assert_eq!(fs::read_to_string(bin.path().join(MARKER))?, "1.2.3");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_download_never_replaces_a_newer_cli_install() -> Result<()> {
+        let (bin, staged, gate) = pair()?;
+        fs::write(bin.path().join(MARKER), "1.3.0")?;
+        assert!(staged.commit(gate).is_err());
+        for p in PROGRAMS {
+            assert_eq!(fs::read(bin.path().join(filename(p)))?, b"old");
+        }
         Ok(())
     }
 

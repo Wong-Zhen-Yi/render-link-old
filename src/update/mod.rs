@@ -15,7 +15,7 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub use install::{GuardUpdate, Staged, restart};
+pub use install::{InstalledUpdate, Staged, restart};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROGRAMS: [&str; 2] = [crate::COMMAND, crate::PROGRAM];

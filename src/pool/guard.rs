@@ -310,6 +310,9 @@ pub struct GuardSnapshot {
     /// Absent on older hosts. Always refreshed when serving a cached snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_enabled: Option<bool>,
+    /// Detect an off/on cycle even when both changes fell between surveys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_generation: Option<u64>,
     pub node: String,
     pub os: String,
     #[serde(default)]
@@ -595,7 +598,7 @@ fn native_waiters(dir: &Path) -> impl Iterator<Item = (PathBuf, WaitingReservati
         })
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1724,6 +1727,7 @@ impl GuardMonitor {
 
         GuardSnapshot {
             pool_enabled: None,
+            pool_generation: None,
             node: self.node.clone(),
             os: std::env::consts::OS.to_owned(),
             cpu_count: std::thread::available_parallelism()
@@ -1916,7 +1920,8 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
 /// sampling live on demand when the host isn't running.
 pub fn local_snapshot() -> GuardSnapshot {
     let mut snapshot = load_snapshot(false);
-    let enabled = super::participation::enabled();
+    snapshot.pool_generation = super::participation::generation().ok();
+    let enabled = snapshot.pool_generation.is_some();
     snapshot.pool_enabled = Some(enabled);
     // Also signal a hold to clients predating pool_enabled. Never feed this
     // preference back into the memory monitor's pause/resume decisions.
@@ -1996,7 +2001,7 @@ fn load_snapshot(admission: bool) -> GuardSnapshot {
 /// Runs the standalone Render Link load-guard loop together with a lightweight
 /// read-only HTTP snapshot server (`GET /guard` -> `GuardSnapshot` JSON).
 pub async fn run_daemon(port: u16) -> Result<()> {
-    let update = crate::update::GuardUpdate::new()?;
+    let update = crate::update::InstalledUpdate::new()?;
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     let shutdown = Arc::new(Notify::new());
     let guard_shutdown = shutdown.clone();
@@ -2007,6 +2012,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
         .with_context(|| format!("could not bind Render Link guard server on port {port}"))?;
     log::info!("Render Link load guard listening on 0.0.0.0:{port}");
 
+    let membership = tokio::spawn(super::membership::monitor());
     let restart_gate = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -2058,6 +2064,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
         }
     };
 
+    membership.abort();
     shutdown.notify_one();
     let _ = guard_task.await;
     drop(listener);
@@ -2073,19 +2080,30 @@ pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnaps
     let host = super::resolve_device_address(device)
         .await
         .unwrap_or_else(|| device.to_owned());
-    let addr = format!("{host}:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(&addr))
+    fetch_snapshot_at(&host, device, port).await
+}
+
+pub(super) async fn fetch_snapshot_at(
+    host: &str,
+    device: &str,
+    port: u16,
+) -> Result<GuardSnapshot> {
+    let addr = (host, port);
+    let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
         .await
-        .with_context(|| format!("timed out connecting to Render Link guard at {addr}"))?
-        .with_context(|| format!("could not connect to Render Link guard at {addr}"))?;
+        .with_context(|| format!("timed out connecting to Render Link guard at {host}:{port}"))?
+        .with_context(|| format!("could not connect to Render Link guard at {host}:{port}"))?;
     let req = format!("GET /guard HTTP/1.1\r\nHost: {device}\r\nConnection: close\r\n\r\n");
     tokio::time::timeout(Duration::from_secs(2), stream.write_all(req.as_bytes()))
         .await
         .context("timed out sending guard request")??;
     let mut raw = Vec::with_capacity(4096);
-    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut raw))
-        .await
-        .context("timed out reading remote guard snapshot")??;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.take(4 * 1024 * 1024).read_to_end(&mut raw),
+    )
+    .await
+    .context("timed out reading remote guard snapshot")??;
     let text = String::from_utf8_lossy(&raw);
     let (_, body) = text
         .split_once("\r\n\r\n")

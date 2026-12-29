@@ -10,6 +10,11 @@ fn help_lists_primary_subcommands() {
     assert!(output.status.success(), "{stdout}");
     for sub in [
         "gui",
+        "health",
+        "devices",
+        "history",
+        "restart",
+        "update",
         "tray",
         "guard",
         "mcp",
@@ -181,4 +186,85 @@ fn render_worker_script_passes_its_own_tests() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn isolated(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rl"));
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("CL_GUARD_FAKE_FREE_MIB", "16384");
+    cmd
+}
+
+fn report(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let result = isolated(home).args(args).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn device_first_runs_preserve_child_flags_and_exit_codes() {
+    let home = tempfile::tempdir().unwrap();
+    let program = if cfg!(windows) {
+        vec!["cmd", "/C", "exit 23"]
+    } else {
+        vec!["sh", "-c", "exit 23"]
+    };
+    let out = isolated(home.path())
+        .args([
+            "run",
+            "--lock",
+            "none",
+            "--local-min-free-mib",
+            "0",
+            "--json",
+            "local",
+        ])
+        .args(program)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(23),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["exit_code"], 23);
+}
+
+#[test]
+fn inspect_local_jobs_and_configuration_without_changing_them() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("cl-renders/_runs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("render.json"),
+        r#"{"job":"Dawn","run_id":"abc","status":"done","owner":"Art","exit_code":0}"#,
+    )
+    .unwrap();
+    let path = home.path();
+    let history = report(path, &["history", "dAWn", "--json"]);
+    assert_eq!(history["jobs"][0]["run_id"], "abc");
+    assert_eq!(
+        report(path, &["history", "missing", "--json"])["jobs"],
+        serde_json::json!([])
+    );
+    assert_eq!(report(path, &["config", "--check", "--json"])["ok"], true);
+    let invalid = isolated(path)
+        .args(["config", "--check", "--exclude", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(!path.join(".config/render-link/pool.json").exists());
+    let devices = report(path, &["devices", "--json"]);
+    assert_eq!(devices["devices"][0]["name"], "local");
+    let health = report(path, &["health", "--port", "0", "--json"]);
+    assert_eq!(health["guard_port"], 0);
+    assert_eq!(health["participation"]["enabled"], true);
+    assert!(health["guards"]["local"].is_object());
 }

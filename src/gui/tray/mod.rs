@@ -22,6 +22,7 @@ use crate::pool::participation::Status;
 
 mod instance;
 use instance::Instance;
+pub(crate) use instance::{close_for_restart, wait_for_desktop};
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -117,6 +118,10 @@ pub(super) struct Desktop {
 
 impl Desktop {
     fn poll(&mut self, ctx: &egui::Context, visible: bool) -> bool {
+        if self.instance.as_ref().is_some_and(Instance::closing) {
+            self.quit = true;
+            return false;
+        }
         self.updates.poll(ctx, visible);
         if self.updates.restart.is_some() {
             self.quit = true;
@@ -197,7 +202,7 @@ impl ApplicationHandler<UserEvent> for Idle {
     }
 }
 
-pub(super) fn run(open: bool) -> Result<()> {
+pub(super) fn run(open: bool, skip_checks: bool) -> Result<()> {
     let instance = if let Some(home) = crate::pool::home_dir() {
         match Instance::claim(&home.join(".cache/render-link"), open) {
             Ok(None) => return Ok(()),
@@ -212,7 +217,7 @@ pub(super) fn run(open: bool) -> Result<()> {
     };
     let desktop = Rc::new(RefCell::new(Desktop {
         instance,
-        updates: super::updates::Updates::load(),
+        updates: super::updates::Updates::load(skip_checks),
         ..Default::default()
     }));
     let mut events = EventLoop::<UserEvent>::with_user_event().build()?;

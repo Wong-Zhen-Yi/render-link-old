@@ -61,6 +61,7 @@ enum Step {
 #[derive(Default)]
 pub(super) struct Updates {
     prefs: Preferences,
+    installation: Option<(update::InstalledUpdate, Instant)>,
     task: BgTask<Result<Step>>,
     available: Option<Update>,
     waiting: Option<Staged>,
@@ -71,14 +72,22 @@ pub(super) struct Updates {
 }
 
 impl Updates {
-    pub fn load() -> Self {
-        let mut state = Self::default();
+    pub fn load(skip_checks: bool) -> Self {
+        let mut state = Self {
+            installation: update::InstalledUpdate::new()
+                .ok()
+                .map(|watch| (watch, Instant::now())),
+            ..Self::default()
+        };
         match Preferences::read() {
             Ok(prefs) => state.prefs = prefs,
             Err(e) => {
                 state.prefs.check = false;
                 state.error = Some(format!("Could not load update preferences. {e:#}"));
             }
+        }
+        if skip_checks {
+            state.next = Some(Instant::now() + INTERVAL);
         }
         state
     }
@@ -129,6 +138,15 @@ impl Updates {
     }
 
     pub fn poll(&mut self, ctx: &EguiContext, visible: bool) {
+        if let Some((watch, last)) = &mut self.installation
+            && last.elapsed() >= Duration::from_secs(5)
+        {
+            *last = Instant::now();
+            if let Ok(Some(_gate)) = watch.ready() {
+                self.restart = Some((watch.exe.clone(), visible));
+                return;
+            }
+        }
         let result = match self.task.poll_state() {
             PollState::Ready(r) => r.and_then(|step| self.finish(ctx, visible, step)),
             PollState::Closed => Err(anyhow::anyhow!("Update check interrupted")),

@@ -15,8 +15,36 @@ Extracted from [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link) so
   - `render-link pool <subcommand>` also remains supported as a backwards-compatible alias.
   - Lock-lane scheduling (`auto`, `cpu`, `gpu`, `none`), RAM/VRAM reservations (`--reserve-ram-mib`, `--reserve-vram-mib`, `--whole-gpu`), per-job memory limits (`systemd-run` `MemoryMax` on Linux, Job Object limits on Windows), and single-machine Blender delegation.
 - **Standalone Load Guard (`render-link guard`):** background RAM/VRAM monitor that holds new jobs and pauses/resumes pool-started jobs under memory pressure, serving read-only snapshots on `GET /guard` (default port `47825`).
-- **Coding-Agent MCP Server (`render-link mcp`):** JSON-RPC 2.0 stdio server exposing `pool_status`, `pool_watch`, `pool_run`, `pool_submit`, `pool_jobs`, `pool_logs`, `pool_wait`, `pool_cancel`, `pool_map`, and `pool_pipeline`.
+- **Coding-Agent MCP Server (`render-link mcp`):** JSON-RPC 2.0 stdio server exposing `pool_status`, `pool_joins`, `pool_watch`, `pool_run`, `pool_submit`, `pool_jobs`, `pool_logs`, `pool_wait`, `pool_cancel`, `pool_map`, and `pool_pipeline`.
 - **Worker Scripts (`scripts/render-offload/`):** cross-platform Python worker (`render-worker.py`) and `render-offload` CLI wrapper.
+
+## Terminal quick start
+
+Like Computer Link, Render Link accepts a computer name followed by a command. Use `local` for this computer, a target from `rl devices` for a specific worker, or `auto` to let the scheduler choose. Put Render Link options before the target. Arguments after the program name belong to that program.
+
+```sh
+rl devices
+rl health
+rl config --check
+rl run local ffmpeg -version
+rl run --via lan room-pc blender --version
+rl submit --job preview --sync-in ./scene auto blender -b {in}/scene.blend -f 1
+rl history preview
+```
+
+`rl run` returns the program's exit code. `rl submit` returns a run ID for `rl logs`, `rl wait` and `rl cancel`. The original `rl run --target local -- ffmpeg -version` and `rl submit -- COMMAND` forms still work. Render Link passes an executable and arguments to the worker. For shell syntax, invoke a shell explicitly, for example `rl run local sh -c 'echo hello'` on Unix.
+
+Use `rl devices --json` for the pool inventory and `rl status` for detailed resource readings. `rl health [--port PORT]` checks the local installation and queries the local and enabled peer guards. `rl config --check` validates the configuration without saving changes. `rl history [QUERY]` searches the latest 100 locally recorded jobs without contacting workers. Use `rl jobs` for a live pool-wide list. Each command also accepts `--json`.
+
+## Pool join notifications
+
+Run the updated guard on participating computers and reconnect each agent's Render Link MCP server. On a receiving computer, the guard and MCP servers share one background survey. The guard keeps recording joins while agents are disconnected. **Connections** shows the latest join for one minute.
+
+The first survey establishes a quiet baseline. Render Link checks configured peers' guards on port 47825 about every 10 seconds and refreshes Computer Link's list of online hosts about once a minute. A new computer must report that its pool switch is on. An off/on cycle counts as a rejoin. A missed response alone does not. Disabled workers and excluded devices are skipped. Discovery never adds workers or changes permissions. A join with `configured: false` means the computer still needs a local worker entry before it can receive jobs from here. For workers without a guard, participation is checked when an agent calls `pool_status`.
+
+- Initialized MCP sessions receive a `notifications/message` notice with `data.event` set to `pool_joined`. Clients can filter these with `logging/setLevel`. A notice may appear only in a client log and cannot wake a closed agent.
+- `pool_status` includes the three most recent joins and a `join_cursor`. Call `pool_joins` with `{}` to read up to 32 events retained on this computer, including after a restart.
+- For a reliable agent response, call `pool_joins` with e.g. `{"after": 12, "timeout_seconds": 120}`, replacing 12 with the last cursor. Save the returned `cursor` for the next call. An empty `joins` array means no new events arrived. If `history_gap` is true, refresh `pool_status`. Each agent can follow events independently.
 
 ## Desktop and tray
 
@@ -26,11 +54,15 @@ The monitor opens on **Connections**. Search the sidebar for a computer, or sele
 - **Timeline** compares queue and execution intervals across computers. Select a job to open its details. Records without enough timing data remain available in **Jobs**, alongside logs, cancellation controls, and the output browser.
 - **Settings** saves the opening view, refresh interval, animation, image previews, and close-to-tray preference on this computer.
 
+From an interactive terminal, `rl` and `rl gui` open the window and return control to the shell. Use `rl gui --foreground` to keep logs attached. `rl restart` closes and reopens the desktop while leaving the guard and jobs running. Use `rl --skip-checks gui`, `rl --skip-checks restart` or `RENDER_LINK_SKIP_CHECKS=1` to skip the startup check without changing saved preferences.
+
 By default, closing the monitor leaves the tray running and stops remote polling. Run `rl gui` again to reopen the same monitor. **Quit Render Link** exits the desktop app. The separate load guard, saved participation setting, and detached jobs are unaffected.
 
 The tray uses the Windows notification area, macOS menu bar, or a Linux StatusNotifierItem host. If a tray is unavailable, the monitor opens as a regular window and closing it exits the app. To start the tray at sign-in, add `render-link tray` to your desktop’s startup applications.
 
 ## Software updates
+
+Run `rl update --check` to check for a signed release or `rl update` to install it without opening a window. The terminal installer exits with an error if the local pool is busy. Use the desktop to wait for an idle period automatically.
 
 **Settings → Software updates** checks GitHub Releases through the signed-in GitHub CLI. Release builds check on startup and every six hours. Enable automatic installation to apply signed updates when local jobs have finished, or use **Check for updates** and **Install when idle**. See [setup and release signing](docs/updates.md).
 

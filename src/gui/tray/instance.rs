@@ -45,9 +45,93 @@ impl Instance {
     }
 }
 
+fn desktop_dir() -> anyhow::Result<PathBuf> {
+    crate::pool::home_dir()
+        .map(|home| home.join(".cache/render-link"))
+        .ok_or_else(|| anyhow::anyhow!("Cannot locate the desktop lock directory"))
+}
+
+fn locked(path: &Path) -> io::Result<bool> {
+    let file = match File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+impl Instance {
+    pub(super) fn closing(&self) -> bool {
+        locked(&self.request.with_file_name("desktop.restart")).unwrap_or(false)
+    }
+}
+
+// A live lock is the shutdown request. If the CLI exits before the desktop
+// responds, no stale marker can close it later.
+pub(crate) fn close_for_restart() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let dir = desktop_dir()?;
+    if !locked(&dir.join("desktop.lock"))? {
+        return Ok(());
+    }
+    let request = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("desktop.restart"))?;
+    request
+        .try_lock()
+        .context("Another desktop restart is in progress")?;
+    wait_until(|| Ok(!locked(&dir.join("desktop.lock"))?))
+        .context("The desktop did not close. Quit Render Link from its tray menu and try again")
+}
+
+pub(crate) fn wait_for_desktop(child: &mut std::process::Child) -> anyhow::Result<()> {
+    let path = desktop_dir()?.join("desktop.lock");
+    wait_until(|| {
+        if locked(&path)? {
+            return Ok(true);
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("Desktop exited with {status}. Run rl gui --foreground for details");
+        }
+        Ok(false)
+    })
+}
+
+fn wait_until(mut ready: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    while !ready()? {
+        anyhow::ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "Timed out waiting for the Render Link desktop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_requires_a_live_request_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = Instance::claim(dir.path(), false).unwrap().unwrap();
+        let request = File::create(dir.path().join("desktop.restart")).unwrap();
+        assert!(!desktop.closing());
+        request.lock().unwrap();
+        assert!(desktop.closing());
+        drop(request);
+        assert!(!desktop.closing());
+    }
 
     #[test]
     fn only_gui_launches_raise_the_running_instance() {

@@ -22,12 +22,18 @@ pub fn display_configured() -> bool {
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+pub(crate) use tray::{close_for_restart, wait_for_desktop};
+
+pub(crate) fn start(tray_only: bool, skip_checks: bool) -> Result<()> {
+    tray::run(!tray_only, skip_checks)
+}
+
 pub fn run() -> Result<()> {
-    tray::run(true)
+    start(false, false)
 }
 
 pub fn run_tray() -> Result<()> {
-    tray::run(false)
+    start(true, false)
 }
 
 fn window_options() -> eframe::NativeOptions {
