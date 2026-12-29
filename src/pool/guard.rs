@@ -1549,7 +1549,7 @@ impl GuardMonitor {
                 let groups: Vec<String> = external_heavy
                     .iter()
                     .filter(|g| g.outside_lock)
-                    .map(|g| format!("{}×{} ({} MiB)", g.process_count, g.group, g.rss_mib))
+                    .map(|g| format!("{}x{} ({} MiB)", g.process_count, g.group, g.rss_mib))
                     .collect();
                 let msg = format!(
                     "Unlocked heavy jobs outside heavy.lock on {}: {} ({unlocked_external_mib} MiB total; report-only)",
@@ -2058,7 +2058,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
 /// for its live `GuardSnapshot`.
 pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnapshot> {
     let addr = format!("{device}:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(&addr))
+    let mut stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to Render Link guard at {addr}"))?
         .with_context(|| format!("could not connect to Render Link guard at {addr}"))?;

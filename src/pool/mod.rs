@@ -514,6 +514,128 @@ struct DeviceSurveyHint {
     can_wake: bool,
 }
 
+/// Runs `cmd` to completion (with an optional timeout) and collects its stdout
+/// and stderr, terminating the entire process tree if the timeout expires or
+/// the future is dropped.
+///
+/// On Windows, stdout and stderr are redirected to temporary files instead of
+/// anonymous pipes to avoid the Win32-OpenSSH `ssh.exe` exit hang when stdout
+/// is piped, and the child is assigned to a kill-on-close Job Object so
+/// grandchildren (`ssh.exe`) are never leaked on timeout or cancellation.
+pub(crate) async fn run_command_output(
+    cmd: &mut Command,
+    timeout: Option<std::time::Duration>,
+) -> Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut out_file = tempfile::tempfile().context("could not create temp stdout file")?;
+        let mut err_file = tempfile::tempfile().context("could not create temp stderr file")?;
+        let out_dup = out_file
+            .try_clone()
+            .context("could not clone temp stdout file")?;
+        let err_dup = err_file
+            .try_clone()
+            .context("could not clone temp stderr file")?;
+        cmd.stdout(Stdio::from(out_dup))
+            .stderr(Stdio::from(err_dup));
+
+        let mut child = cmd.spawn().context("could not spawn command")?;
+        let job = guard::WindowsMemoryJob::new(None).ok();
+        if let Some(ref j) = job {
+            let _ = j.assign_child(&child);
+        }
+
+        let status = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, child.wait()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    if let Some(ref j) = job {
+                        j.terminate();
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    anyhow::bail!("command timed out after {}s", dur.as_secs());
+                }
+            },
+            None => child.wait().await?,
+        };
+        drop(job);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let _ = out_file.seek(SeekFrom::Start(0));
+        let _ = out_file.read_to_end(&mut stdout);
+        let _ = err_file.seek(SeekFrom::Start(0));
+        let _ = err_file.read_to_end(&mut stderr);
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    #[cfg(unix)]
+    {
+        struct UnixPgroupGuard(Option<u32>);
+        impl Drop for UnixPgroupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    // SAFETY: negative pid signals the child's own process group
+                    // created via `process_group(0)`.
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        async fn read_pipe(
+            mut pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+        ) -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = pipe {
+                tokio::io::AsyncReadExt::read_to_end(r, &mut buf).await?;
+            }
+            Ok(buf)
+        }
+
+        cmd.process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("could not spawn command")?;
+        let mut guard = UnixPgroupGuard(child.id());
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+
+        let wait_fut = async {
+            let (status, stdout, stderr) =
+                tokio::join!(child.wait(), read_pipe(out_pipe), read_pipe(err_pipe));
+            Ok::<_, std::io::Error>(std::process::Output {
+                status: status?,
+                stdout: stdout.unwrap_or_default(),
+                stderr: stderr.unwrap_or_default(),
+            })
+        };
+
+        let output = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, wait_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    drop(guard);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    anyhow::bail!("command timed out after {}s", dur.as_secs());
+                }
+            },
+            None => wait_fut.await?,
+        };
+        guard.0 = None;
+        Ok(output)
+    }
+}
+
 /// Asks `worker` for its readings. The survey fields (`hosting`, `commit`,
 /// `route_path`, `can_wake`) are left for `node_with_final_hint` to fill in.
 async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route) -> NodeStatus {
@@ -545,9 +667,7 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
     hide_window(&mut probe);
     probe
         .args(["run", "--via", via.as_arg(), &worker.device, &probe_cmd])
-        .stdin(Stdio::null())
-        // A probe is dropped when the survey says the device is offline.
-        .kill_on_drop(true);
+        .stdin(Stdio::null());
     // When the guard snapshot already arrived (older host without cpu_count),
     // cap the fallback SSH wait so busy workers never stall pool_status for 12 s.
     let timeout = if remote_guard.is_some() && tool.is_none() {
@@ -555,9 +675,9 @@ async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route
     } else {
         std::time::Duration::from_secs(12)
     };
-    let res = tokio::time::timeout(timeout, probe.output()).await;
+    let res = run_command_output(&mut probe, Some(timeout)).await;
 
-    let Ok(Ok(output)) = res else {
+    let Ok(output) = res else {
         if let Some(gs) = remote_guard
             && gs.pool_enabled.is_some()
             && tool.is_none()
@@ -811,10 +931,24 @@ struct DeviceEntry {
     name: String,
     #[serde(default)]
     path: String,
-    #[serde(default)]
+    #[serde(default, alias = "computer_link")]
     app: Option<String>,
     #[serde(default)]
     commit: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DevicesPayload {
+    Wrapped { devices: Vec<DeviceEntry> },
+    List(Vec<DeviceEntry>),
+}
+
+fn parse_cl_devices_json(bytes: &[u8]) -> Option<Vec<DeviceEntry>> {
+    match serde_json::from_slice::<DevicesPayload>(bytes).ok()? {
+        DevicesPayload::Wrapped { devices } => Some(devices),
+        DevicesPayload::List(devices) => Some(devices),
+    }
 }
 
 fn short_commit(raw: &str) -> String {
@@ -855,17 +989,14 @@ async fn query_cl_devices() -> Option<Vec<DeviceEntry>> {
     let cl = current_exe_or_cl();
     let mut cmd = Command::new(&cl);
     hide_window(&mut cmd);
-    cmd.args(["devices", "--json"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+    cmd.args(["devices", "--json"]).stdin(Stdio::null());
+    let out = run_command_output(&mut cmd, Some(std::time::Duration::from_secs(5)))
         .await
-        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    serde_json::from_slice::<Vec<DeviceEntry>>(&out.stdout).ok()
+    parse_cl_devices_json(&out.stdout)
 }
 
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
@@ -1327,7 +1458,7 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
         return Ok(0);
     }
     println!(
-        "Computer Link Compute Pool (excluded: {})",
+        "Render Link Compute Pool (excluded: {})",
         if st.excluded.is_empty() {
             "none".to_owned()
         } else {
@@ -1423,7 +1554,7 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
                         } else {
                             ""
                         };
-                        format!("{}×{} {} MiB{tag}", e.process_count, e.group, e.rss_mib)
+                        format!("{}x{} {} MiB{tag}", e.process_count, e.group, e.rss_mib)
                     })
                     .collect();
                 println!(
@@ -1492,7 +1623,7 @@ pub async fn cmd_run(args: PoolRunArgs) -> Result<i32> {
         whole_gpu: args.whole_gpu,
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
-        capture_output: false,
+        capture_output: args.json,
         command: args.command,
     };
     match exec::run_single(&cfg, opts).await {
@@ -1754,7 +1885,7 @@ pub async fn cmd_map(args: PoolMapArgs) -> Result<i32> {
         local_min_free_mib: args.local_min_free_mib.unwrap_or(cfg.local_min_free_mib),
         keep_remote: args.keep_remote,
         dry_run: args.dry_run,
-        capture_output: false,
+        capture_output: args.json,
         command: args.command,
     };
     let rep = exec::run_map(&cfg, opts).await?;
@@ -1779,7 +1910,7 @@ pub async fn cmd_pipeline(args: PoolPipelineArgs) -> Result<i32> {
     };
     let spec: dag::PipelineSpec =
         serde_json::from_str(&raw).context("could not parse pipeline JSON")?;
-    let rep = dag::run_pipeline(&cfg, spec, args.dry_run, args.via, false).await?;
+    let rep = dag::run_pipeline(&cfg, spec, args.dry_run, args.via, args.json).await?;
     if args.json || args.dry_run {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     }
@@ -2043,5 +2174,35 @@ mod tests {
             !node.busy,
             "a CPU-lane job should not mark the heavy/GPU lane busy"
         );
+    }
+
+    #[test]
+    fn parse_cl_devices_json_handles_wrapped_and_bare_payloads() {
+        let wrapped = br#"{
+          "devices": [
+            {
+              "address": "100.84.147.92",
+              "commit": "7f55ba6ddaf44fc3464731fb21237e9b90dcc552",
+              "computer_link": "hosting, ready",
+              "name": "room-pc",
+              "path": "direct"
+            }
+          ]
+        }"#;
+        let devs = parse_cl_devices_json(wrapped).expect("wrapped devices JSON should parse");
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "room-pc");
+        assert_eq!(devs[0].path, "direct");
+        assert_eq!(devs[0].app.as_deref(), Some("hosting, ready"));
+        assert_eq!(
+            devs[0].commit.as_deref(),
+            Some("7f55ba6ddaf44fc3464731fb21237e9b90dcc552")
+        );
+
+        let bare = br#"[{"name":"mac","path":"offline","app":null,"commit":null}]"#;
+        let devs2 = parse_cl_devices_json(bare).expect("bare array JSON should parse");
+        assert_eq!(devs2.len(), 1);
+        assert_eq!(devs2[0].name, "mac");
+        assert_eq!(devs2[0].path, "offline");
     }
 }

@@ -54,16 +54,34 @@ enum Command {
 }
 
 pub fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("render_link=info"))
-        .format_target(false)
-        .init();
-    if let Err(e) = entry() {
+    init_logging();
+    if let Err(e) = entry(false) {
         eprintln!("[rl ERROR] {e:#}");
         std::process::exit(1);
     }
 }
 
-fn entry() -> Result<()> {
+/// Entry point for the console-subsystem `rl` binary.
+///
+/// On Windows, `rl.exe` is built with the console subsystem so PowerShell and
+/// `cmd.exe` wait synchronously and receive stdout/stderr natively; when asked
+/// to open the GUI (`rl` or `rl gui`), it launches sibling `render-link.exe`
+/// detached so no console window stays attached.
+pub fn main_cli() {
+    init_logging();
+    if let Err(e) = entry(true) {
+        eprintln!("[rl ERROR] {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn init_logging() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("render_link=info"))
+        .format_target(false)
+        .init();
+}
+
+fn entry(prefer_gui_binary: bool) -> Result<()> {
     let cli = Cli::parse();
     #[cfg(target_os = "linux")]
     if cli.command.is_none() && !gui::display_configured() {
@@ -75,14 +93,14 @@ fn entry() -> Result<()> {
         return Ok(());
     }
     let Some(command) = cli.command else {
-        return gui::run();
+        return launch_gui(prefer_gui_binary);
     };
-    dispatch(command)
+    dispatch(command, prefer_gui_binary)
 }
 
-fn dispatch(command: Command) -> Result<()> {
+fn dispatch(command: Command, prefer_gui_binary: bool) -> Result<()> {
     match command {
-        Command::Gui => gui::run(),
+        Command::Gui => launch_gui(prefer_gui_binary),
         Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         Command::Pool { command } | Command::Direct(command) => {
@@ -90,6 +108,27 @@ fn dispatch(command: Command) -> Result<()> {
             std::process::exit(code);
         }
     }
+}
+
+fn launch_gui(prefer_gui_binary: bool) -> Result<()> {
+    #[cfg(windows)]
+    if prefer_gui_binary
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let gui_exe = dir.join(format!("{PROGRAM}.exe"));
+        if gui_exe.is_file() && gui_exe != exe {
+            let mut cmd = std::process::Command::new(&gui_exe);
+            cmd.arg("gui")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            util::spawn_detached_hidden(&mut cmd)?;
+            return Ok(());
+        }
+    }
+    let _ = prefer_gui_binary;
+    gui::run()
 }
 
 fn pool_runtime() -> Result<tokio::runtime::Runtime> {

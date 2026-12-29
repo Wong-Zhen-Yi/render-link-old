@@ -1914,7 +1914,18 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
 
     with launch_gate():
         require_pool(generation)
-        proc = subprocess.Popen(cmd, **kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except PermissionError:
+            # Inside a Windows Job Object without JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            # (e.g. sshd or nested runners), CREATE_BREAKAWAY_FROM_JOB raises
+            # WinError 5 (Access is denied); fall back without breakaway.
+            CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+            if os.name == "nt" and (kwargs.get("creationflags", 0) & CREATE_BREAKAWAY_FROM_JOB):
+                kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+                proc = subprocess.Popen(cmd, **kwargs)
+            else:
+                raise
         state_file = STATE_ROOT / f"{run_id}.json"
         out_rel_str = (
             str(spec["out_subdir"]).replace("\\", "/").strip("/")

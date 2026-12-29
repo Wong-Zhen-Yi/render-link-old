@@ -432,9 +432,8 @@ async fn worker_json_call(worker: &WorkerConfig, via: Route, args: &str) -> Resu
     call_cmd
         .args(["run", "--via", via.as_arg(), &worker.device, &cmd])
         .stdin(Stdio::null());
-    let output = tokio::time::timeout(Duration::from_secs(30), call_cmd.output())
+    let output = super::run_command_output(&mut call_cmd, Some(Duration::from_secs(30)))
         .await
-        .with_context(|| format!("timed out talking to worker {}", worker.name))?
         .with_context(|| format!("could not run `cl run` for {}", worker.name))?;
 
     let raw_out = String::from_utf8_lossy(&output.stdout);
@@ -769,8 +768,7 @@ fn submit_local(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::util::detach_hidden(&mut cmd);
-    let child = match cmd.spawn() {
+    let child = match crate::util::spawn_detached_hidden(&mut cmd) {
         Ok(child) => child,
         Err(e) => {
             let _ = fs::remove_file(&state_file);
@@ -884,7 +882,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         }
         let _ = fs::write(
             &spec.log_file,
-            format!("[cl-pool:local:{}] ERROR: {msg}\n", spec.job),
+            format!("[rl-pool:local:{}] ERROR: {msg}\n", spec.job),
         );
         state.status = "failed".to_owned();
         state.exit_code = Some(127);
@@ -930,7 +928,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
     let mut log_fh = File::create(&spec.log_file)?;
     let _ = writeln!(
         log_fh,
-        "[cl-pool:local:{}] owner={} priority={} limit={:?}MiB cwd={} cmd={}",
+        "[rl-pool:local:{}] owner={} priority={} limit={:?}MiB cwd={} cmd={}",
         spec.job,
         res.owner,
         res.priority,
@@ -984,7 +982,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
                     1
                 };
                 let msg = format!("could not start `{prog}`: {e}");
-                let _ = writeln!(log_fh, "[cl-pool:local:{}] ERROR: {msg}", spec.job);
+                let _ = writeln!(log_fh, "[rl-pool:local:{}] ERROR: {msg}", spec.job);
                 state.status = "failed".to_owned();
                 state.exit_code = Some(code);
                 state.finished_ms = Some(now_ms());
@@ -1032,7 +1030,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
             timed_out = !cancel_now;
             let _ = writeln!(
                 log_fh,
-                "[cl-pool:local:{}] {}; ending the whole process tree",
+                "[rl-pool:local:{}] {}; ending the whole process tree",
                 spec.job,
                 if cancel_now {
                     "cancel requested".to_owned()
@@ -1641,8 +1639,8 @@ pub async fn job_logs(
         log_cmd
             .args(["run", "--via", "auto", &worker.device, &cmd])
             .stdin(Stdio::null());
-        let out = tokio::time::timeout(Duration::from_secs(20), log_cmd.output()).await;
-        if let Ok(Ok(res)) = out
+        let out = super::run_command_output(&mut log_cmd, Some(Duration::from_secs(20))).await;
+        if let Ok(res) = out
             && res.status.success()
         {
             let raw = String::from_utf8_lossy(&res.stdout).into_owned();

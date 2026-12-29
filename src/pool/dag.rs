@@ -304,7 +304,7 @@ pub async fn run_pipeline(
     let shared_dir_default = spec.shared_dir.clone();
 
     eprintln!(
-        "[cl pipeline] Starting `{}` ({} task(s), topological order: {})",
+        "[rl pipeline] Starting `{}` ({} task(s), topological order: {})",
         pipeline_name,
         task_map.len(),
         order.join(" -> ")
@@ -329,7 +329,7 @@ pub async fn run_pipeline(
             for id in to_skip {
                 pending.remove(&id);
                 failed_or_skipped.insert(id.clone());
-                eprintln!("[cl pipeline] Skipped `{id}` (upstream dependency failed)");
+                eprintln!("[rl pipeline] Skipped `{id}` (upstream dependency failed)");
                 outcomes.insert(
                     id.clone(),
                     TaskOutcome {
@@ -364,7 +364,7 @@ pub async fn run_pipeline(
             let def_sync_delete = shared_sync_delete;
             let def_out = shared_out.clone();
             let def_shared = shared_dir_default.clone();
-            eprintln!("[cl pipeline] Launching `{id}`...");
+            eprintln!("[rl pipeline] Launching `{id}`...");
             running.spawn(async move {
                 execute_pipeline_task(
                     &cfg_c,
@@ -397,7 +397,7 @@ pub async fn run_pipeline(
             };
             let ok = outcome.status == "done";
             eprintln!(
-                "[cl pipeline] Finished `{}`: {} ({:.1}s)",
+                "[rl pipeline] Finished `{}`: {} ({:.1}s)",
                 outcome.id, outcome.status, outcome.elapsed_s
             );
             if ok {
@@ -640,7 +640,7 @@ async fn execute_pipeline_task(
             }
             _ => {
                 eprintln!(
-                    "[cl pipeline] Retrying `{}` (attempt {}/{})...",
+                    "[rl pipeline] Retrying `{}` (attempt {}/{})...",
                     task.id,
                     attempts + 1,
                     task.retries + 1

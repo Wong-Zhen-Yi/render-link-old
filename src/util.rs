@@ -118,6 +118,58 @@ pub fn detach_hidden(command: &mut Command) {
     }
 }
 
+/// Spawns a detached, hidden child process without leaking the parent's
+/// inherited stdout/stderr pipe handles into the detached child on Windows.
+///
+/// Without this, a caller capturing `rl submit`'s stdout via a pipe (e.g.
+/// Python `subprocess.run(..., capture_output=True)` or MCP) would wait for
+/// the detached worker to finish before seeing EOF on stdout/stderr.
+pub fn spawn_detached_hidden(command: &mut Command) -> std::io::Result<std::process::Child> {
+    detach_hidden(command);
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+
+        static STDIO_GUARD: Mutex<()> = Mutex::new(());
+        let _lock = STDIO_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restore = Vec::new();
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle / GetHandleInformation / SetHandleInformation
+            // are standard Win32 calls operating on the current process's stdio handles.
+            unsafe {
+                let h = GetStdHandle(std_id);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    let mut flags: u32 = 0;
+                    if GetHandleInformation(h, &mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                    {
+                        let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                        restore.push(h);
+                    }
+                }
+            }
+        }
+        let result = command.spawn();
+        for h in restore {
+            // SAFETY: `h` was returned by GetStdHandle above and had HANDLE_FLAG_INHERIT set.
+            unsafe {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+}
+
 /// Locates the Computer Link CLI (`cl` / `computer-link`) used for remote SSH
 /// execution, fast LAN file transfers, folder sync, and device discovery.
 pub fn cl_exe() -> PathBuf {
@@ -132,7 +184,8 @@ pub fn cl_exe() -> PathBuf {
         let candidates = [
             home.join(r"AppData\Local\computer-link\bin\computer-link.exe"),
             home.join(r".local\share\computer-link\bin\computer-link.exe"),
-            home.join(r".local\bin\cl.cmd"),
+            home.join(r".local\bin\computer-link.exe"),
+            home.join(r".local\bin\cl.exe"),
         ];
         #[cfg(not(windows))]
         let candidates = [
@@ -145,7 +198,42 @@ pub fn cl_exe() -> PathBuf {
             }
         }
     }
+    // Prefer native `.exe` on PATH over `.cmd` wrappers on Windows so
+    // `CreateProcessW` launches directly without cmd.exe quoting issues.
+    #[cfg(windows)]
+    if let Some(found) = find_in_path(&["computer-link.exe", "cl.exe", "cl.cmd"]) {
+        return found;
+    }
+    #[cfg(not(windows))]
+    if let Some(found) = find_in_path(&["computer-link", "cl"]) {
+        return found;
+    }
+    #[cfg(windows)]
+    if let Some(home) = crate::pool::home_dir() {
+        let cmd = home.join(r".local\bin\cl.cmd");
+        if cmd.is_file() {
+            return cmd;
+        }
+    }
     PathBuf::from("cl")
+}
+
+/// Searches `PATH` in order for the first matching filename from `names`.
+pub(crate) fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    find_in_path_var(&path_var, names)
+}
+
+fn find_in_path_var(path_var: &std::ffi::OsStr, names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        for dir in std::env::split_paths(path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Locates this `render-link` executable (used for local `pool worker-exec`).
@@ -265,4 +353,21 @@ fn parse_vm_stat_avail_mib(text: &str) -> Option<u64> {
         .saturating_add(speculative_pages)
         .saturating_add(purgeable_pages);
     (avail_pages > 0).then(|| avail_pages.saturating_mul(page_size) / (1024 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_in_path_prefers_names_in_priority_order() -> Result<()> {
+        let d1 = tempfile::tempdir()?;
+        let d2 = tempfile::tempdir()?;
+        std::fs::write(d1.path().join("cl.cmd"), b"@echo off\n")?;
+        std::fs::write(d2.path().join("computer-link.exe"), b"exe")?;
+        let joined = std::env::join_paths([d1.path(), d2.path()])?;
+        let found = find_in_path_var(&joined, &["computer-link.exe", "cl.exe", "cl.cmd"]);
+        assert_eq!(found, Some(d2.path().join("computer-link.exe")));
+        Ok(())
+    }
 }

@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "render-link"
 path = "src/main.rs"
 
+[[bin]]
+name = "rl"
+path = "src/bin/rl.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }

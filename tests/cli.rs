@@ -38,6 +38,98 @@ fn help_lists_primary_subcommands() {
         "{}",
         String::from_utf8_lossy(&pool_help.stderr)
     );
+
+    // Console `rl` binary exposes the same CLI.
+    let rl_help = Command::new(env!("CARGO_BIN_EXE_rl"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        rl_help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rl_help.stderr)
+    );
+}
+
+#[test]
+fn run_json_keeps_stdout_valid_json() {
+    let (prog, args): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd", &["/C", "echo child-stdout-line"])
+    } else {
+        (
+            "sh",
+            &["-c", "echo child-stdout-line; echo child-stderr-line >&2"],
+        )
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_rl"))
+        .args([
+            "run", "--target", "local", "--lock", "none", "--owner", "cli-test", "--job",
+            "cli-json", "--json", "--", prog,
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not valid JSON ({e}):\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(doc["exit_code"], 0);
+    assert!(
+        doc["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("child-stdout-line"),
+        "expected captured stdout in JSON: {doc}"
+    );
+}
+
+#[test]
+fn pipeline_json_keeps_stdout_valid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe.json");
+    let cmd = if cfg!(windows) {
+        serde_json::json!(["cmd", "/C", "echo pipe-child-out"])
+    } else {
+        serde_json::json!(["sh", "-c", "echo pipe-child-out"])
+    };
+    let spec = serde_json::json!({
+        "name": "cli-test-pipe",
+        "tasks": [
+            {
+                "id": "s1",
+                "target": "local",
+                "lock": "none",
+                "cmd": cmd
+            }
+        ]
+    });
+    std::fs::write(&pipe, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rl"))
+        .args(["pipeline", "--json"])
+        .arg(&pipe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not valid JSON ({e}):\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["tasks"][0]["id"], "s1");
+    assert_eq!(doc["tasks"][0]["status"], "done");
 }
 
 #[test]

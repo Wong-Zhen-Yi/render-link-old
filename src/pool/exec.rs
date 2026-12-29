@@ -1892,6 +1892,22 @@ async fn run_remote_task(
     })
 }
 
+/// Removes internal `__RENDER_METRICS__ {...}` protocol lines emitted by
+/// `render-worker.py` so they never leak into user stdout/stderr or JSON output.
+pub(crate) fn strip_render_metrics(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        if chunk
+            .trim_end_matches(['\r', '\n'])
+            .starts_with("__RENDER_METRICS__ ")
+        {
+            continue;
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
 async fn run_cl_remote_command(
     cl: &Path,
     via: &str,
@@ -1903,11 +1919,12 @@ async fn run_cl_remote_command(
     hide_window(&mut cmd);
     cmd.args(["run", "--via", via, device, remote_cmd]);
     if capture_output {
-        let out = cmd.stdin(Stdio::null()).output().await?;
-        let out_raw = String::from_utf8_lossy(&out.stdout);
-        let err_raw = String::from_utf8_lossy(&out.stderr);
-        let (out_b, out_t) = bound_output(&out_raw);
-        let (err_b, err_t) = bound_output(&err_raw);
+        cmd.stdin(Stdio::null());
+        let out = super::run_command_output(&mut cmd, None).await?;
+        let out_clean = strip_render_metrics(&String::from_utf8_lossy(&out.stdout));
+        let err_clean = strip_render_metrics(&String::from_utf8_lossy(&out.stderr));
+        let (out_b, out_t) = bound_output(&out_clean);
+        let (err_b, err_t) = bound_output(&err_clean);
         Ok((
             out.status.code().unwrap_or(1),
             Some(out_b),
@@ -1916,8 +1933,52 @@ async fn run_cl_remote_command(
             err_t,
         ))
     } else {
-        let status = cmd.status().await?;
-        Ok((status.code().unwrap_or(1), None, false, None, false))
+        #[cfg(windows)]
+        {
+            use std::io::IsTerminal;
+            if !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal() {
+                cmd.stdin(Stdio::null());
+                let out = super::run_command_output(&mut cmd, None).await?;
+                let out_clean = strip_render_metrics(&String::from_utf8_lossy(&out.stdout));
+                let err_clean = strip_render_metrics(&String::from_utf8_lossy(&out.stderr));
+                if !out_clean.is_empty() {
+                    let _ = std::io::Write::write_all(&mut std::io::stdout(), out_clean.as_bytes());
+                }
+                if !err_clean.is_empty() {
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), err_clean.as_bytes());
+                }
+                return Ok((out.status.code().unwrap_or(1), None, false, None, false));
+            }
+            let status = cmd.status().await?;
+            Ok((status.code().unwrap_or(1), None, false, None, false))
+        }
+        #[cfg(not(windows))]
+        {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            cmd.stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let err_pipe = child.stderr.take();
+            let err_task = tokio::spawn(async move {
+                let Some(pipe) = err_pipe else { return };
+                let mut reader = BufReader::new(pipe);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if !line
+                        .trim_end_matches(['\r', '\n'])
+                        .starts_with("__RENDER_METRICS__ ")
+                    {
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+                    }
+                    line.clear();
+                }
+            });
+            let status = child.wait().await?;
+            let _ = err_task.await;
+            Ok((status.code().unwrap_or(1), None, false, None, false))
+        }
     }
 }
 
@@ -1985,7 +2046,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         && free_mib < opts.local_min_free_mib
     {
         eprintln!(
-            "[cl map] Skipping local worker (free RAM {free_mib} MiB < {} MiB)",
+            "[rl map] Skipping local worker (free RAM {free_mib} MiB < {} MiB)",
             opts.local_min_free_mib
         );
         use_local = false;
@@ -2031,7 +2092,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     if use_local && !remote_workers.is_empty() {
         let res = job_resources_for(&base_run_opts, local_node.ram_total_mib);
         if local_lane_busy(local_node, opts.lock, &res) {
-            eprintln!("[cl map] Local lane busy; remote peers will handle all chunks.");
+            eprintln!("[rl map] Local lane busy; remote peers will handle all chunks.");
             use_local = false;
         }
     }
@@ -2046,7 +2107,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         .chain(use_local.then(|| "local x1".to_owned()))
         .collect();
     eprintln!(
-        "[cl map] Dispatching {} item(s) in {total_chunks} chunk(s) [{} | lock={} | job={job_id}]",
+        "[rl map] Dispatching {} item(s) in {total_chunks} chunk(s) [{} | lock={} | job={job_id}]",
         opts.items.len(),
         worker_desc.join(" + "),
         opts.lock.as_str()
@@ -2166,7 +2227,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
                     && avail < min_ram
                 {
                     eprintln!(
-                        "[cl map] Local worker pausing (free RAM {avail} MiB < {min_ram} MiB); remote peers finishing remaining chunks."
+                        "[rl map] Local worker pausing (free RAM {avail} MiB < {min_ram} MiB); remote peers finishing remaining chunks."
                     );
                     return;
                 }
@@ -2269,7 +2330,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     let elapsed_s = round2(started.elapsed().as_secs_f64());
     let ok = fail_vec.is_empty();
     eprintln!(
-        "[cl map] Done in {elapsed_s:.1}s: {:?}, failures={}",
+        "[rl map] Done in {elapsed_s:.1}s: {:?}, failures={}",
         comp_map,
         fail_vec.len()
     );
@@ -2626,5 +2687,18 @@ mod tests {
         assert!(!wildcard_match("*.png", "frame_001.jpg"));
         assert!(wildcard_match("clip_?.npz", "clip_a.npz"));
         assert!(!wildcard_match("clip_?.npz", "clip_ab.npz"));
+    }
+
+    #[test]
+    fn strip_render_metrics_removes_protocol_lines_only() {
+        let raw =
+            "hello-win-ok\r\n__RENDER_METRICS__ {\"run_id\": \"abc\", \"exec_s\": 0.2}\r\nsecond\n";
+        assert_eq!(strip_render_metrics(raw), "hello-win-ok\r\nsecond\n");
+
+        let only_metrics = "__RENDER_METRICS__ {\"run_id\": \"abc\"}\n";
+        assert_eq!(strip_render_metrics(only_metrics), "");
+
+        let plain = "line1\nline2";
+        assert_eq!(strip_render_metrics(plain), "line1\nline2");
     }
 }
