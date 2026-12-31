@@ -14,6 +14,7 @@ use super::{PROGRAMS, digest, filename};
 use crate::pool::participation::idle_gate;
 
 const MARKER: &str = ".render-link-version";
+const LOCAL_MARKER: &str = ".render-link-local-build";
 const STAGING_PREFIX: &str = ".render-link-update-";
 const STAGING_LOCK: &str = ".lock";
 const LEGACY_STALE_AGE: Duration = Duration::from_secs(10 * 60);
@@ -26,7 +27,7 @@ pub struct Staged {
     version: String,
 }
 
-fn resolve_exe(exe: PathBuf) -> PathBuf {
+pub(super) fn resolve_exe(exe: PathBuf) -> PathBuf {
     if exe
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
@@ -42,17 +43,33 @@ fn resolve_exe(exe: PathBuf) -> PathBuf {
 impl Staged {
     pub(super) fn new(exe: PathBuf, version: &str) -> Result<Self> {
         let exe = resolve_exe(exe);
-        let bin = exe.parent().context("Missing install directory")?;
+        let bin = exe
+            .parent()
+            .context("Missing install directory")?
+            .to_path_buf();
         ensure!(
             PROGRAMS.iter().any(|p| exe == bin.join(filename(p))),
             "Unknown Render Link executable name"
         );
-        for program in PROGRAMS {
-            let file = bin.join(filename(program));
-            ensure!(
-                file.symlink_metadata().is_ok_and(|m| m.is_file()),
-                "Install rl and render-link together in a writable directory"
-            );
+        Self::new_in_dir(&bin, exe, version, false)
+    }
+
+    pub(super) fn new_local(bin: &Path, version: &str) -> Result<Self> {
+        fs::create_dir_all(bin)
+            .with_context(|| format!("Could not create install directory {}", bin.display()))?;
+        let exe = bin.join(filename(crate::COMMAND));
+        Self::new_in_dir(bin, exe, version, true)
+    }
+
+    fn new_in_dir(bin: &Path, exe: PathBuf, version: &str, allow_missing: bool) -> Result<Self> {
+        if !allow_missing {
+            for program in PROGRAMS {
+                let file = bin.join(filename(program));
+                ensure!(
+                    file.symlink_metadata().is_ok_and(|m| m.is_file()),
+                    "Install rl and render-link together in a writable directory"
+                );
+            }
         }
         prune_stale_staging_dirs(bin);
         let dir = tempfile::Builder::new()
@@ -99,7 +116,7 @@ impl Staged {
         Ok(true)
     }
 
-    pub fn commit(self, _gate: File) -> Result<PathBuf> {
+    pub fn commit(self, gate: File) -> Result<PathBuf> {
         let bin = self.exe.parent().unwrap();
         // Both the desktop and the CLI can stage an update. Under the
         // admission lock, reject a second install or a stale downgrade.
@@ -109,23 +126,50 @@ impl Staged {
                 "Another updater already installed version {installed}"
             );
         }
-        let mut backups = Vec::new();
+        let version = self.version.clone();
+        self.swap_and_mark(gate, false, MARKER, &version)
+    }
+
+    /// Installs a locally built binary pair (including same-version rebuilds)
+    /// and updates the local-build restart marker without altering the signed
+    /// release version marker.
+    pub fn commit_local(self, gate: File, token: &str) -> Result<PathBuf> {
+        self.swap_and_mark(gate, true, LOCAL_MARKER, token)
+    }
+
+    fn swap_and_mark(
+        self,
+        _gate: File,
+        allow_missing: bool,
+        marker_name: &str,
+        marker_value: &str,
+    ) -> Result<PathBuf> {
+        let bin = self.exe.parent().unwrap();
+        let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let mut swap = || -> Result<()> {
             for program in PROGRAMS {
                 let path = bin.join(filename(program));
-                ensure!(path.symlink_metadata()?.is_file(), "Installation changed");
-                let backup = self.dir.path().join(format!("{program}.old"));
-                #[cfg(unix)]
-                fs::hard_link(&path, &backup)?;
-                // Windows permits a running image to be renamed, but won't
-                // replace it in place. Keep the old image until both succeed.
-                #[cfg(windows)]
-                fs::rename(&path, &backup)?;
+                let exists = path.symlink_metadata().is_ok_and(|m| m.is_file());
+                if !allow_missing {
+                    ensure!(exists, "Installation changed");
+                }
+                let backup = if exists {
+                    let backup = self.dir.path().join(format!("{program}.old"));
+                    #[cfg(unix)]
+                    fs::hard_link(&path, &backup)?;
+                    // Windows permits a running image to be renamed, but won't
+                    // replace it in place. Keep the old image until both succeed.
+                    #[cfg(windows)]
+                    fs::rename(&path, &backup)?;
+                    Some(backup)
+                } else {
+                    None
+                };
                 backups.push((path.clone(), backup));
                 fs::rename(self.dir.path().join(filename(program)), path)?;
             }
-            crate::util::atomic_write(&bin.join(MARKER), |file| {
-                file.write_all(self.version.as_bytes())?;
+            crate::util::atomic_write(&bin.join(marker_name), |file| {
+                file.write_all(marker_value.as_bytes())?;
                 file.sync_all()?;
                 Ok(())
             })
@@ -133,14 +177,19 @@ impl Staged {
         if let Err(error) = swap() {
             let mut failed = false;
             for (path, backup) in backups.into_iter().rev() {
-                #[cfg(windows)]
-                if path.exists()
-                    && fs::rename(&path, self.dir.path().join(path.file_name().unwrap())).is_err()
-                {
-                    failed = true;
-                    continue;
+                if let Some(backup) = backup {
+                    #[cfg(windows)]
+                    if path.exists()
+                        && fs::rename(&path, self.dir.path().join(path.file_name().unwrap()))
+                            .is_err()
+                    {
+                        failed = true;
+                        continue;
+                    }
+                    failed |= fs::rename(backup, path).is_err();
+                } else if path.exists() {
+                    let _ = fs::remove_file(&path);
                 }
-                failed |= fs::rename(backup, path).is_err();
             }
             if failed {
                 return Err(error).with_context(|| {
@@ -240,24 +289,32 @@ pub fn restart(exe: &Path, args: &[&str]) -> Result<()> {
     }
 }
 
-// Watch the completion marker next to this process. A CLI update can
-// replace a running desktop or guard without touching other installations.
+// Watch the completion markers next to this process. A CLI update (signed or
+// local rebuild) can replace a running desktop or guard without touching other
+// installations.
 pub struct InstalledUpdate {
     pub exe: PathBuf,
     initial: Option<String>,
+    initial_local: Option<String>,
     retry_prune: AtomicBool,
 }
 
 impl InstalledUpdate {
     pub fn new() -> Result<Self> {
         let exe = resolve_exe(std::env::current_exe()?);
+        Ok(Self::for_exe(exe))
+    }
+
+    fn for_exe(exe: PathBuf) -> Self {
         let remaining = exe.parent().is_some_and(prune_stale_staging_dirs);
         let initial = fs::read_to_string(exe.with_file_name(MARKER)).ok();
-        Ok(Self {
+        let initial_local = fs::read_to_string(exe.with_file_name(LOCAL_MARKER)).ok();
+        Self {
             exe,
             initial,
+            initial_local,
             retry_prune: AtomicBool::new(remaining),
-        })
+        }
     }
 
     pub fn ready(&self) -> Result<Option<File>> {
@@ -270,6 +327,12 @@ impl InstalledUpdate {
         if let Ok(value) = fs::read_to_string(self.exe.with_file_name(MARKER))
             && Some(&value) != self.initial.as_ref()
             && semver::Version::parse(&value)? > semver::Version::parse(super::VERSION)?
+        {
+            return idle_gate();
+        }
+        if let Ok(local) = fs::read_to_string(self.exe.with_file_name(LOCAL_MARKER))
+            && !local.trim().is_empty()
+            && Some(&local) != self.initial_local.as_ref()
         {
             return idle_gate();
         }
@@ -416,6 +479,42 @@ mod tests {
         assert!(
             !kept_path.exists(),
             "unlocked staging dir should be pruned once Staged is dropped"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_local_replaces_same_version_pair_and_signals_watcher() -> Result<()> {
+        let bin = tempfile::tempdir()?;
+        for p in PROGRAMS {
+            fs::write(bin.path().join(filename(p)), b"v1")?;
+        }
+        fs::write(bin.path().join(MARKER), super::super::VERSION)?;
+        let watcher = InstalledUpdate::for_exe(bin.path().join(filename("render-link")));
+        assert_eq!(watcher.initial_local, None);
+
+        let staged = Staged::new_local(bin.path(), super::super::VERSION)?;
+        for p in PROGRAMS {
+            fs::write(staged.dir.path().join(filename(p)), b"v2")?;
+        }
+        let gate = tempfile::tempfile()?;
+        gate.lock()?;
+        staged.commit_local(gate, "0.1.1+local-abc")?;
+        for p in PROGRAMS {
+            assert_eq!(fs::read(bin.path().join(filename(p)))?, b"v2");
+        }
+        assert_eq!(
+            fs::read_to_string(bin.path().join(MARKER))?,
+            super::super::VERSION
+        );
+        assert_eq!(
+            fs::read_to_string(bin.path().join(LOCAL_MARKER))?,
+            "0.1.1+local-abc"
+        );
+        // Local marker differs from initial_local so watcher detects the update.
+        assert_ne!(
+            fs::read_to_string(watcher.exe.with_file_name(LOCAL_MARKER)).ok(),
+            watcher.initial_local
         );
         Ok(())
     }

@@ -56,11 +56,17 @@ enum Command {
     },
     /// Close and reopen the desktop without stopping the guard or jobs.
     Restart,
-    /// Install the latest signed release when local jobs are idle.
+    /// Install the latest signed release (or build from a local checkout with --local) when local jobs are idle.
     Update {
         /// Check for a newer signed version without installing it.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         check: bool,
+        /// Build and install from a local Render Link checkout (defaults to the current repo or ~/Documents/GitHub/render-link).
+        #[arg(long, value_name = "DIR", num_args = 0..=1)]
+        local: Option<Option<std::path::PathBuf>>,
+        /// Target installation directory for --local (defaults to the installed rl directory).
+        #[arg(long, value_name = "DIR", requires = "local")]
+        dir: Option<std::path::PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -134,7 +140,12 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
             launch_gui(launch, prefer_gui_binary, skip_checks)
         }
         Command::Health { port, json } => pool_runtime()?.block_on(cli::health(port, json)),
-        Command::Update { check, json } => cli::update(check, json),
+        Command::Update {
+            check,
+            local,
+            dir,
+            json,
+        } => cli::update(check, local, dir, json),
         Command::Guard { port } => guard_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         #[cfg(windows)]
@@ -265,5 +276,42 @@ mod tests {
         assert_eq!(args.device, None);
         assert_eq!(args.target, "auto");
         assert_eq!(args.command, ["tool", "--json"]);
+    }
+
+    #[test]
+    fn update_command_supports_local_checkout_and_target_dir() {
+        let cli = Cli::try_parse_from(["rl", "update", "--local"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                check: false,
+                local: Some(None),
+                dir: None,
+                json: false,
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "rl",
+            "update",
+            "--local",
+            "/tmp/repo",
+            "--dir",
+            "/tmp/bin",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                check: false,
+                local: Some(Some(ref p)),
+                dir: Some(ref d),
+                json: true,
+            }) if p == std::path::Path::new("/tmp/repo") && d == std::path::Path::new("/tmp/bin")
+        ));
+
+        assert!(Cli::try_parse_from(["rl", "update", "--check", "--local"]).is_err());
+        assert!(Cli::try_parse_from(["rl", "update", "--dir", "/tmp/bin"]).is_err());
     }
 }

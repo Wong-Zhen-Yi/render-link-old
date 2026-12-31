@@ -288,7 +288,36 @@ pub async fn health(port: u16, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn update(check_only: bool, as_json: bool) -> Result<()> {
+pub fn update(
+    check_only: bool,
+    local: Option<Option<std::path::PathBuf>>,
+    dir: Option<std::path::PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    if let Some(source) = local {
+        let installed = update::install_local(source.as_deref(), dir.as_deref(), as_json)?;
+        let message = format!(
+            "Installed local Render Link {} to {}. Running guard and desktop from that folder will restart automatically when idle.",
+            installed.version,
+            installed.install_dir.display()
+        );
+        if as_json {
+            println!(
+                "{}",
+                json!({
+                    "version": installed.version,
+                    "source": installed.source_dir,
+                    "install_dir": installed.install_dir,
+                    "installed": true,
+                    "local": true,
+                    "message": message,
+                })
+            );
+        } else {
+            println!("{message}");
+        }
+        return Ok(());
+    }
     let mut latest = None;
     let status = match update::check()? {
         update::Check::NoReleases => "No stable releases published yet.",
