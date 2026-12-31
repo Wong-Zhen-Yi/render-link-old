@@ -323,6 +323,9 @@ pub struct GuardEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardSnapshot {
+    /// Absent on older hosts. Running Render Link version serving this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// Absent on older hosts. Always refreshed when serving a cached snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_enabled: Option<bool>,
@@ -1804,6 +1807,7 @@ impl GuardMonitor {
             .map(|f| f.saturating_sub(reserved_vram_mib));
 
         GuardSnapshot {
+            version: Some(crate::update::VERSION.to_owned()),
             pool_enabled: None,
             pool_generation: None,
             job_scope: None,
@@ -2015,6 +2019,7 @@ async fn run_guard_loop_with_cache(
 }
 
 fn overlay_live_participation(mut snapshot: GuardSnapshot) -> GuardSnapshot {
+    snapshot.version = Some(crate::update::VERSION.to_owned());
     snapshot.cpu_percent = super::cpu::usage_percent().or(snapshot.cpu_percent);
     snapshot.pool_generation = super::participation::generation().ok();
     let enabled = snapshot.pool_generation.is_some();

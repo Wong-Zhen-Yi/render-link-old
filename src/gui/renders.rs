@@ -2891,6 +2891,7 @@ mod tests {
 
     pub(super) fn sample_guard(node: &str) -> GuardSnapshot {
         GuardSnapshot {
+            version: Some(crate::update::VERSION.into()),
             pool_enabled: Some(true),
             pool_generation: Some(0),
             job_scope: Some(crate::pool::participation::JobScope::All),

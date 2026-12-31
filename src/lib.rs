@@ -56,9 +56,9 @@ enum Command {
     },
     /// Close and reopen the desktop without stopping the guard or jobs.
     Restart,
-    /// Install the latest signed release (or build from a local checkout with --local) when local jobs are idle.
+    /// Install the latest signed release (or build from a local checkout with --local) when local jobs are idle, and sync peer computers running a different version.
     Update {
-        /// Check for a newer signed version without installing it.
+        /// Check for a newer signed version and peer version differences without installing.
         #[arg(long, conflicts_with = "local")]
         check: bool,
         /// Build and install from a local Render Link checkout (defaults to the current repo or ~/Documents/GitHub/render-link).
@@ -67,6 +67,9 @@ enum Command {
         /// Target installation directory for --local (defaults to the installed rl directory).
         #[arg(long, value_name = "DIR", requires = "local")]
         dir: Option<std::path::PathBuf>,
+        /// Skip checking and updating remote peer computers.
+        #[arg(long, conflicts_with = "local")]
+        no_peers: bool,
         #[arg(long)]
         json: bool,
     },
@@ -144,8 +147,9 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
             check,
             local,
             dir,
+            no_peers,
             json,
-        } => cli::update(check, local, dir, json),
+        } => cli::update(check, local, dir, no_peers, json),
         Command::Guard { port } => guard_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         #[cfg(windows)]
@@ -287,6 +291,7 @@ mod tests {
                 check: false,
                 local: Some(None),
                 dir: None,
+                no_peers: false,
                 json: false,
             })
         ));
@@ -307,11 +312,25 @@ mod tests {
                 check: false,
                 local: Some(Some(ref p)),
                 dir: Some(ref d),
+                no_peers: false,
                 json: true,
             }) if p == std::path::Path::new("/tmp/repo") && d == std::path::Path::new("/tmp/bin")
         ));
 
+        let cli = Cli::try_parse_from(["rl", "update", "--check", "--no-peers"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                check: true,
+                local: None,
+                dir: None,
+                no_peers: true,
+                json: false,
+            })
+        ));
+
         assert!(Cli::try_parse_from(["rl", "update", "--check", "--local"]).is_err());
+        assert!(Cli::try_parse_from(["rl", "update", "--no-peers", "--local"]).is_err());
         assert!(Cli::try_parse_from(["rl", "update", "--dir", "/tmp/bin"]).is_err());
     }
 }

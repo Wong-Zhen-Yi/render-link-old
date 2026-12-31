@@ -180,6 +180,8 @@ enum GuardHealth {
         state: &'static str,
         running: usize,
         waiting: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     Unavailable {
         error: String,
@@ -201,6 +203,7 @@ async fn probe_guard(host: &str, port: u16) -> GuardHealth {
             },
             running: s.running.len(),
             waiting: s.waiting.len(),
+            version: s.version,
         },
         Ok(Err(e)) => GuardHealth::Unavailable {
             error: e.to_string(),
@@ -278,7 +281,17 @@ pub async fn health(port: u16, as_json: bool) -> Result<()> {
                     state,
                     running,
                     waiting,
-                } => println!("  {name:<15} {state} · {running} running, {waiting} waiting"),
+                    version,
+                } => {
+                    let ver = match version.as_deref() {
+                        Some(v) if v != update::VERSION => {
+                            format!(" · v{v} (differs from local v{})", update::VERSION)
+                        }
+                        Some(v) => format!(" · v{v}"),
+                        None => String::new(),
+                    };
+                    println!("  {name:<15} {state} · {running} running, {waiting} waiting{ver}");
+                }
                 GuardHealth::Unavailable { error } => {
                     println!("  {name:<15} unavailable ({error})")
                 }
@@ -292,6 +305,7 @@ pub fn update(
     check_only: bool,
     local: Option<Option<std::path::PathBuf>>,
     dir: Option<std::path::PathBuf>,
+    no_peers: bool,
     as_json: bool,
 ) -> Result<()> {
     if let Some(source) = local {
@@ -339,16 +353,39 @@ pub fn update(
             }
         }
     };
+    let installed = !check_only && latest.is_some();
+    let local_version = if installed {
+        latest.as_deref().unwrap_or(update::VERSION)
+    } else {
+        update::VERSION
+    };
+    let peers = if no_peers || update::peers::peer_updates_disabled() {
+        Vec::new()
+    } else {
+        update::sync_peers_blocking(local_version, check_only, guard::DEFAULT_GUARD_PORT)?
+    };
     if as_json {
         println!(
             "{}",
-            json!({"version":update::VERSION,"update":latest,"installed":!check_only && latest.is_some(),"message":status})
+            json!({
+                "version": update::VERSION,
+                "update": latest,
+                "installed": installed,
+                "message": status,
+                "peers": peers,
+            })
         );
     } else {
         if let Some(version) = latest {
             println!("Render Link {} → {version}", update::VERSION);
         }
         println!("{status}");
+        if !peers.is_empty() {
+            println!("Peers");
+            for peer in &peers {
+                println!("  {:<15} {}", peer.name, peer.message);
+            }
+        }
     }
     Ok(())
 }

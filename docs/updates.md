@@ -10,6 +10,10 @@ Open **Settings → Software updates**. Release builds check at desktop startup 
 
 Select **Check for updates** at any time. Select **Install when idle** for a single update or enable **Install automatically** for future releases. Automatic installation defaults to off. Preferences live in `~/.config/render-link/updates.json`. **Cancel** prevents the pending install. Closing the desktop completely ends the update session.
 
+## Peer version sync
+
+`rl update` and the desktop updater also check the Render Link version on configured peer computers (using each peer's load guard snapshot when available, falling back to `rl --version` over SSH). If a peer is running an older version than this computer, `rl update` (or the desktop's **Update peers** button / automatic updates) runs `rl update --json` on that peer over SSH so it installs the latest signed release when idle. Pass `--no-peers` to `rl update` to skip checking remote computers. `rl health` also reports each online guard's version and highlights mismatches.
+
 ## What changes
 
 Render Link verifies the platform manifest with its embedded Ed25519 public key and checks the SHA-256 digest and reported version of each executable. It stages downloads beside the installation. The desktop waits for local pool jobs and finalization, retries every 15 seconds and takes the pool launch lock for the replacement. Other machines may continue rendering. A failed replacement attempts to restore both previous files.

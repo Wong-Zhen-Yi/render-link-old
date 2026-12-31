@@ -13,7 +13,7 @@ use super::{
     task::{BgTask, PollState},
     theme, widgets,
 };
-use crate::update::{self, Check, Staged, Update};
+use crate::update::{self, Check, PeerState, PeerUpdateResult, Staged, Update};
 
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const RETRY: Duration = Duration::from_secs(15);
@@ -54,8 +54,9 @@ impl Preferences {
 }
 
 enum Step {
-    Checked(Check),
+    Checked(Check, Vec<PeerUpdateResult>),
     Prepared(Staged, bool),
+    PeersUpdated(Vec<PeerUpdateResult>),
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ pub(super) struct Updates {
     task: BgTask<Result<Step>>,
     available: Option<Update>,
     waiting: Option<Staged>,
+    peers: Vec<PeerUpdateResult>,
     next: Option<Instant>,
     status: String,
     error: Option<String>,
@@ -95,9 +97,31 @@ impl Updates {
     fn check(&mut self, ctx: &EguiContext) {
         self.error = None;
         self.available = None;
-        self.status = "Checking GitHub Releases…".into();
+        self.status = "Checking GitHub Releases and peers…".into();
         self.next = Some(Instant::now() + INTERVAL);
-        self.task = BgTask::spawn_thread(ctx, || update::check().map(Step::Checked));
+        self.task = BgTask::spawn_thread(ctx, || {
+            let check = update::check()?;
+            let peers = update::sync_peers_blocking(
+                update::VERSION,
+                true,
+                crate::pool::guard::DEFAULT_GUARD_PORT,
+            )
+            .unwrap_or_default();
+            Ok(Step::Checked(check, peers))
+        });
+    }
+
+    fn update_peers(&mut self, ctx: &EguiContext) {
+        self.error = None;
+        self.status = "Updating peers with a different version…".into();
+        self.task = BgTask::spawn_thread(ctx, || {
+            update::sync_peers_blocking(
+                update::VERSION,
+                false,
+                crate::pool::guard::DEFAULT_GUARD_PORT,
+            )
+            .map(Step::PeersUpdated)
+        });
     }
 
     fn install(&mut self, ctx: &EguiContext, update: Update) {
@@ -112,16 +136,36 @@ impl Updates {
 
     fn finish(&mut self, ctx: &EguiContext, visible: bool, step: Step) -> Result<()> {
         match step {
-            Step::Checked(Check::NoReleases) => {
-                self.status = "No stable releases published yet.".into()
-            }
-            Step::Checked(Check::Current) => self.status = "Render Link is up to date.".into(),
-            Step::Checked(Check::Available(update)) => {
-                if self.prefs.check && self.prefs.install {
-                    self.install(ctx, update);
-                } else {
-                    self.status = format!("Signed update v{} available.", update.version());
-                    self.available = Some(update);
+            Step::Checked(check, peers) => {
+                let has_outdated = peers.iter().any(|p| p.state == PeerState::Outdated);
+                self.peers = peers;
+                match check {
+                    Check::NoReleases => {
+                        if self.prefs.check && self.prefs.install && has_outdated {
+                            self.update_peers(ctx);
+                        } else {
+                            self.status = "No stable releases published yet.".into();
+                        }
+                    }
+                    Check::Current => {
+                        if self.prefs.check && self.prefs.install && has_outdated {
+                            self.update_peers(ctx);
+                        } else if has_outdated {
+                            self.status =
+                                "This computer is up to date. Some peers have a different version."
+                                    .into();
+                        } else {
+                            self.status = "Render Link is up to date.".into();
+                        }
+                    }
+                    Check::Available(update) => {
+                        if self.prefs.check && self.prefs.install {
+                            self.install(ctx, update);
+                        } else {
+                            self.status = format!("Signed update v{} available.", update.version());
+                            self.available = Some(update);
+                        }
+                    }
                 }
             }
             Step::Prepared(staged, ready) => {
@@ -132,6 +176,24 @@ impl Updates {
                     self.waiting = Some(staged);
                     self.next = Some(Instant::now() + RETRY);
                 }
+            }
+            Step::PeersUpdated(peers) => {
+                let updated = peers
+                    .iter()
+                    .filter(|p| p.state == PeerState::Updated)
+                    .count();
+                let busy = peers.iter().filter(|p| p.state == PeerState::Busy).count();
+                self.peers = peers;
+                self.status = if updated > 0 {
+                    format!(
+                        "Updated {updated} peer{}.",
+                        if updated == 1 { "" } else { "s" }
+                    )
+                } else if busy > 0 {
+                    "Some peers are busy with active jobs; try again when idle.".into()
+                } else {
+                    "Peer version check complete.".into()
+                };
             }
         }
         Ok(())
@@ -226,6 +288,14 @@ impl Updates {
                 {
                     self.install(ui.ctx(), update);
                 }
+                if self
+                    .peers
+                    .iter()
+                    .any(|p| matches!(p.state, PeerState::Outdated | PeerState::Busy))
+                    && ui.button("Update peers").clicked()
+                {
+                    self.update_peers(ui.ctx());
+                }
             }
             if let Some(message) = &self.error {
                 ui.colored_label(theme::RED, message);
@@ -233,6 +303,29 @@ impl Updates {
                 ui.label(&self.status);
             }
         });
+        if !self.peers.is_empty() {
+            ui.add_space(4.0);
+            for peer in &self.peers {
+                let text = format!("{}: {}", peer.name, peer.message);
+                match peer.state {
+                    PeerState::Current => {
+                        ui.weak(text);
+                    }
+                    PeerState::Updated => {
+                        ui.colored_label(theme::GREEN, text);
+                    }
+                    PeerState::Error => {
+                        ui.colored_label(theme::RED, text);
+                    }
+                    PeerState::Outdated
+                    | PeerState::NewerThanLocal
+                    | PeerState::NoRelease
+                    | PeerState::Busy => {
+                        ui.colored_label(theme::AMBER, text);
+                    }
+                }
+            }
+        }
     }
 
     fn cancel(&mut self) {
@@ -255,7 +348,7 @@ mod tests {
                 check: true,
                 install: true,
             },
-            task: BgTask::spawn_thread(&ctx, || Ok(Step::Checked(Check::Current))),
+            task: BgTask::spawn_thread(&ctx, || Ok(Step::Checked(Check::Current, Vec::new()))),
             ..Default::default()
         };
         updates.cancel();

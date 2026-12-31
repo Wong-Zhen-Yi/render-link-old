@@ -1,6 +1,7 @@
 //! Signed updates for the two desktop/CLI executables in one installation.
 mod github;
 mod install;
+pub mod peers;
 
 use std::{
     env::consts::{ARCH, EXE_SUFFIX, OS},
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use install::{InstalledUpdate, Staged, restart};
+pub use peers::{PeerState, PeerUpdateResult, sync_peers_blocking};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROGRAMS: [&str; 2] = [crate::COMMAND, crate::PROGRAM];
