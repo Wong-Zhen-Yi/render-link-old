@@ -1,13 +1,24 @@
 //! Native Windows notification-area and macOS menu-bar integration.
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver},
+};
+
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
-use super::{Action, MenuState, OPEN, QUIT, icon};
+use super::{Action, MenuState, OPEN, QUIT, WakeFn, icon};
+
+enum NativeEvent {
+    Open,
+    Menu(MenuEvent),
+}
 
 pub(super) struct Tray {
     icon: TrayIcon,
+    events: Receiver<NativeEvent>,
     status: MenuItem,
     open: MenuItem,
     toggle: MenuItem,
@@ -18,7 +29,26 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub(super) fn new(state: MenuState) -> anyhow::Result<Self> {
+    pub(super) fn new(state: MenuState, wake: WakeFn) -> anyhow::Result<Self> {
+        let (tx, events) = mpsc::channel();
+        let tray_tx = tx.clone();
+        let tray_wake = Arc::clone(&wake);
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                let _ = tray_tx.send(NativeEvent::Open);
+                tray_wake();
+            }
+        }));
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            let _ = tx.send(NativeEvent::Menu(event));
+            wake();
+        })));
         let status = MenuItem::new(state.status, false, None);
         let open = MenuItem::new(OPEN, true, None);
         let toggle = MenuItem::new(state.toggle(), state.enabled.is_some(), None);
@@ -45,6 +75,7 @@ impl Tray {
             .build()?;
         Ok(Self {
             icon,
+            events,
             status,
             open,
             toggle,
@@ -69,32 +100,26 @@ impl Tray {
     }
 
     pub(super) fn next(&self) -> Option<Action> {
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                event,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                NativeEvent::Open => return Some(Action::Open),
+                NativeEvent::Menu(event) => {
+                    if event.id() == self.open.id() {
+                        return Some(Action::Open);
+                    }
+                    if event.id() == self.quit.id() {
+                        return Some(Action::Quit);
+                    }
+                    if event.id() == self.toggle.id() {
+                        return self.state.enabled.map(|on| Action::Set(!on));
+                    }
+                    if event.id() == self.scope.id() {
+                        return self.state.next_scope().map(Action::SetScope);
+                    }
+                    if event.id() == self.sleep.id() {
+                        return Some(Action::ToggleSleep);
+                    }
                 }
-            ) {
-                return Some(Action::Open);
-            }
-        }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id() == self.open.id() {
-                return Some(Action::Open);
-            }
-            if event.id() == self.quit.id() {
-                return Some(Action::Quit);
-            }
-            if event.id() == self.toggle.id() {
-                return self.state.enabled.map(|on| Action::Set(!on));
-            }
-            if event.id() == self.scope.id() {
-                return self.state.next_scope().map(Action::SetScope);
-            }
-            if event.id() == self.sleep.id() {
-                return Some(Action::ToggleSleep);
             }
         }
         None

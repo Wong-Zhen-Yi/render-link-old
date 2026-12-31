@@ -135,7 +135,7 @@ fn entry(prefer_gui_binary: bool) -> Result<()> {
         }
         Command::Health { port, json } => pool_runtime()?.block_on(cli::health(port, json)),
         Command::Update { check, json } => cli::update(check, json),
-        Command::Guard { port } => pool_runtime()?.block_on(pool::guard::run_daemon(port)),
+        Command::Guard { port } => guard_runtime()?.block_on(pool::guard::run_daemon(port)),
         Command::Mcp => mcp::main(),
         #[cfg(windows)]
         Command::WindowsSuspend => util::suspend_windows(),
@@ -188,6 +188,15 @@ fn launch_gui(launch: Command, prefer_gui_binary: bool, skip_checks: bool) -> Re
         return gui::wait_for_desktop(&mut child);
     }
     gui::start(tray, skip_checks)
+}
+
+fn guard_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(60))
+        .enable_all()
+        .build()?)
 }
 
 fn pool_runtime() -> Result<tokio::runtime::Runtime> {

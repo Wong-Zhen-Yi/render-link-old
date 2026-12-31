@@ -396,7 +396,6 @@ impl Default for RendersView {
 
 impl RendersView {
     /// Drops GPU thumbnail textures and pending decodes.
-    #[allow(dead_code)]
     pub(super) fn release_idle_resources(&mut self) {
         if !self.thumbs.entries.is_empty() || self.thumbs.job.is_running() {
             self.thumbs.clear();
@@ -563,11 +562,19 @@ impl Gui {
                 .max(Duration::from_secs(5))
         };
         let due_fast = force_remote
-            || self
+            || (self
                 .renders
                 .asked_fast
-                .is_none_or(|at| at.elapsed() >= refresh_every);
-        if minimized || self.renders.fast_job.is_running() || !due_fast {
+                .is_none_or(|at| at.elapsed() >= refresh_every)
+                && self
+                    .renders
+                    .heard_fast
+                    .is_none_or(|at| at.elapsed() >= refresh_every));
+        if minimized {
+            self.renders.release_idle_resources();
+            return;
+        }
+        if self.renders.fast_job.is_running() || !due_fast {
             return;
         }
         self.renders.asked_fast = Some(Instant::now());

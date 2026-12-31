@@ -1,19 +1,33 @@
 //! Local compute pool participation controls.
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    mpsc::{self, RecvTimeoutError},
+};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::task::{BgTask, PollState};
+use super::tray::{Instance, Waker};
 use super::{theme, widgets};
 use crate::pool::participation::{self, JobScope, Status};
 use crate::pool::workloads::SimpleJobLimits;
 
+const INSTANCE_WATCH_EVERY: Duration = Duration::from_millis(500);
+const ACTIVE_STATUS_EVERY: Duration = Duration::from_secs(1);
+const IDLE_STATUS_EVERY: Duration = Duration::from_secs(3);
+const ERROR_STATUS_EVERY: Duration = Duration::from_secs(5);
+
+struct PoolWorker {
+    tx: mpsc::Sender<Action>,
+    rx: mpsc::Receiver<Result<Status, String>>,
+}
+
 #[derive(Default)]
 pub(super) struct PoolControl {
-    task: BgTask<anyhow::Result<Status>>,
+    worker: Option<PoolWorker>,
     status: Option<Status>,
     error: Option<String>,
-    refreshed: Option<Instant>,
     saving: bool,
 }
 
@@ -25,45 +39,139 @@ enum Action {
     Update,
 }
 
-impl PoolControl {
-    fn start(&mut self, ctx: &egui::Context, action: Action) {
-        self.saving = !matches!(action, Action::Refresh);
-        self.task = BgTask::spawn_thread(ctx, move || {
-            match action {
-                Action::Refresh => {}
-                Action::Set(enabled) => participation::set(enabled)?,
-                Action::SetScope(scope) => participation::set_job_scope(scope)?,
-                Action::Update => participation::update_worker()?,
+fn run_action(action: Action) -> Result<Status, String> {
+    let apply = || -> anyhow::Result<Status> {
+        match action {
+            Action::Refresh => {}
+            Action::Set(enabled) => participation::set(enabled)?,
+            Action::SetScope(scope) => participation::set_job_scope(scope)?,
+            Action::Update => participation::update_worker()?,
+        }
+        participation::status()
+    };
+    apply().map_err(|err| format!("{err:#}"))
+}
+
+fn spawn_worker(waker: Arc<Waker>, instance_request: Option<PathBuf>) -> PoolWorker {
+    let (tx, rx_cmd) = mpsc::channel::<Action>();
+    let (tx_res, rx_res) = mpsc::channel::<Result<Status, String>>();
+    std::thread::Builder::new()
+        .name("rl-pool-watch".into())
+        .spawn(move || {
+            // Run the initial status check immediately on startup.
+            let initial = run_action(Action::Refresh);
+            let mut interval = next_interval(&initial);
+            let mut last_check = Instant::now();
+            let mut last_sent = Some(initial.clone());
+            if tx_res.send(initial).is_err() {
+                return;
             }
-            participation::status()
-        });
+            waker.wake();
+
+            loop {
+                let wait = if instance_request.is_some() {
+                    INSTANCE_WATCH_EVERY.min(interval.saturating_sub(last_check.elapsed()))
+                } else {
+                    interval.saturating_sub(last_check.elapsed())
+                };
+                match rx_cmd.recv_timeout(wait) {
+                    Ok(action) => {
+                        let outcome = run_action(action);
+                        interval = next_interval(&outcome);
+                        last_check = Instant::now();
+                        last_sent = Some(outcome.clone());
+                        if tx_res.send(outcome).is_err() {
+                            return;
+                        }
+                        waker.wake();
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(req) = instance_request.as_deref()
+                            && Instance::has_signal(req)
+                        {
+                            waker.wake();
+                        }
+                        if last_check.elapsed() >= interval {
+                            let outcome = run_action(Action::Refresh);
+                            interval = next_interval(&outcome);
+                            last_check = Instant::now();
+                            if last_sent.as_ref() != Some(&outcome) {
+                                last_sent = Some(outcome.clone());
+                                if tx_res.send(outcome).is_err() {
+                                    return;
+                                }
+                                waker.wake();
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        })
+        .expect("spawn pool watcher thread");
+    PoolWorker { tx, rx: rx_res }
+}
+
+fn next_interval(outcome: &Result<Status, String>) -> Duration {
+    match outcome {
+        Ok(status) if status.finishing => ACTIVE_STATUS_EVERY,
+        Ok(_) => IDLE_STATUS_EVERY,
+        Err(_) => ERROR_STATUS_EVERY,
+    }
+}
+
+impl PoolControl {
+    fn ensure_worker(&mut self, waker: &Arc<Waker>, instance_request: Option<PathBuf>) {
+        if self.worker.is_none() {
+            self.worker = Some(spawn_worker(Arc::clone(waker), instance_request));
+        }
     }
 
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
-        let result = match self.task.poll_state() {
-            PollState::Ready(result) => Some(result),
-            PollState::Closed => Some(Err(anyhow::anyhow!("Pool check interrupted"))),
-            PollState::Pending => None,
-        };
-        if let Some(result) = result {
-            self.refreshed = Some(Instant::now());
-            match result {
-                Ok(status) => {
-                    self.status = Some(status);
-                    self.error = None;
-                }
-                Err(err) => {
-                    self.status = None;
-                    self.error = Some(format!("{err:#}"));
+    fn start(&mut self, ctx: &egui::Context, action: Action) {
+        self.saving = !matches!(action, Action::Refresh);
+        if self.worker.is_none() {
+            let waker = Arc::new(Waker::default());
+            waker.set_ctx(Some(ctx.clone()));
+            self.worker = Some(spawn_worker(waker, None));
+        }
+        if let Some(worker) = &self.worker
+            && worker.tx.send(action).is_err()
+        {
+            self.saving = false;
+            self.error = Some("Pool check interrupted".to_owned());
+        }
+    }
+
+    pub(super) fn poll(&mut self, waker: &Arc<Waker>, instance_request: Option<PathBuf>) {
+        self.ensure_worker(waker, instance_request);
+        let mut disconnected = false;
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.rx.try_recv() {
+                    Ok(Ok(status)) => {
+                        self.status = Some(status);
+                        self.error = None;
+                        self.saving = false;
+                    }
+                    Ok(Err(err)) => {
+                        self.status = None;
+                        self.error = Some(err);
+                        self.saving = false;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
+        }
+        if disconnected {
+            self.worker = None;
+            self.status = None;
+            self.error = Some("Pool check interrupted".to_owned());
             self.saving = false;
         }
-        let interval = Duration::from_secs(if self.error.is_some() { 5 } else { 1 });
-        if !self.task.is_running() && self.refreshed.is_none_or(|t| t.elapsed() >= interval) {
-            self.start(ctx, Action::Refresh);
-        }
-        ctx.request_repaint_after(interval);
     }
 
     pub(super) fn tray_state(&self) -> super::tray::MenuState {

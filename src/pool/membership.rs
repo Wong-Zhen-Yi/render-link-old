@@ -169,6 +169,13 @@ pub(crate) fn changes(after: Option<u64>) -> Result<Changes> {
     Ok(read()?.changes(after))
 }
 
+/// Lightweight `(mtime, size)` stamp for `pool-joins.json` so idle MCP loops
+/// skip reading and parsing the journal when nothing changed.
+pub(crate) fn journal_stamp() -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(directory().ok()?.join("pool-joins.json")).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 // Reuse explicit status checks for script-only workers. An idle MCP session
 // must never launch remote commands just to discover participation.
 pub(crate) fn record_workers(status: &PoolStatus) -> Result<()> {
@@ -299,11 +306,11 @@ async fn survey(peers: BTreeMap<String, Peer>, port: u16) -> Vec<Observation> {
     observations
 }
 
-async fn lead() -> Result<()> {
+async fn lead() -> Result<bool> {
     let leader = open_lock("pool-survey.lock")?;
     match leader.try_lock() {
         Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::WouldBlock) => return Ok(false),
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let local = crate::util::local_hostname();
@@ -325,10 +332,15 @@ async fn lead() -> Result<()> {
 
 pub(crate) async fn monitor() {
     loop {
-        if let Err(e) = lead().await {
-            log::warn!("Could not check render pool membership: {e:#}");
-        }
-        sleep(Duration::from_secs(10)).await;
+        let wait = match lead().await {
+            Ok(false) => Duration::from_secs(30),
+            Ok(true) => Duration::from_secs(10),
+            Err(e) => {
+                log::warn!("Could not check render pool membership: {e:#}");
+                Duration::from_secs(10)
+            }
+        };
+        sleep(wait).await;
     }
 }
 

@@ -44,8 +44,11 @@ const MAX_RECENT_EVENTS: usize = 12;
 const MAX_EVENTS_LOG_BYTES: u64 = 256 * 1024;
 const IDLE_TICK: Duration = Duration::from_secs(5);
 const ACTIVE_TICK: Duration = Duration::from_secs(2);
-const GPU_SAMPLE_EVERY: Duration = Duration::from_secs(30);
-const STATE_FRESH_MS: u64 = 15_000;
+const GPU_SAMPLE_EVERY: Duration = Duration::from_secs(60);
+const STATE_WRITE_IDLE_EVERY: Duration = Duration::from_secs(25);
+const STATE_FRESH_MS: u64 = 35_000;
+const STALE_ACTIVE_GRACE: Duration = Duration::from_secs(5);
+const STALE_CANCEL_AGE: Duration = Duration::from_secs(3600);
 const ROOM_QUEUE_BACKLOG_WARN: usize = 9;
 
 /// Per-machine memory guard thresholds (in MiB).
@@ -406,6 +409,8 @@ struct ActiveJobMeta {
     whole_gpu: bool,
     #[serde(default)]
     started_ms: Option<u64>,
+    #[serde(default)]
+    cancel_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -871,6 +876,7 @@ fn detect_external_heavy(
 fn read_active_jobs(
     procs: &[ProcessInfo],
     paused_ids: &HashSet<String>,
+    clean_stale: bool,
 ) -> (Vec<ManagedJobInfo>, HashSet<u32>) {
     let Some(dir) = active_jobs_dir() else {
         return (Vec::new(), HashSet::new());
@@ -881,10 +887,26 @@ fn read_active_jobs(
     let by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
     let mut jobs = Vec::new();
     let mut pool_pids = HashSet::new();
+    let now = SystemTime::now();
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        let ext = path.extension().and_then(|s| s.to_str());
+        if ext == Some("cancel") {
+            if clean_stale
+                && !path.with_extension("json").exists()
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= STALE_CANCEL_AGE)
+            {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if ext != Some("json") {
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
@@ -902,6 +924,21 @@ fn read_active_jobs(
             && !is_local_pid_alive(meta.pid)
             && !meta.worker_pid.is_some_and(is_local_pid_alive)
         {
+            if clean_stale
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= STALE_ACTIVE_GRACE)
+            {
+                let _ = fs::remove_file(&path);
+                if let Some(cf) = meta.cancel_file.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = fs::remove_file(cf);
+                } else {
+                    let _ = fs::remove_file(path.with_extension("cancel"));
+                }
+            }
             continue;
         }
         let run_id = meta.run_id.unwrap_or_else(|| {
@@ -1815,7 +1852,7 @@ impl GuardMonitor {
         let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         let (mut waiting, waiting_pids) =
             read_waiting_jobs(&live_pids, Some(&mut self.finished_runs));
-        let (running, mut pool_pids) = read_active_jobs(&procs, &self.paused_runs);
+        let (running, mut pool_pids) = read_active_jobs(&procs, &self.paused_runs, true);
         waiting.retain(|w| !running.iter().any(|j| j.run_id == w.run_id));
         pool_pids.extend(waiting_pids);
         let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
@@ -1879,7 +1916,7 @@ impl GuardMonitor {
         let should_write = self.last_written_summary.as_ref() != Some(&summary)
             || self
                 .last_write_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+                .is_none_or(|at| at.elapsed() >= STATE_WRITE_IDLE_EVERY);
         if should_write {
             write_guard_state(&snapshot);
             self.last_written_summary = Some(summary);
@@ -1895,7 +1932,7 @@ impl GuardMonitor {
             return;
         }
         let procs = activity::process_snapshot();
-        let (running, _) = read_active_jobs(&procs, &self.paused_runs);
+        let (running, _) = read_active_jobs(&procs, &self.paused_runs, false);
         for job in running {
             if job.managed_by_pool && self.paused_runs.contains(&job.run_id) {
                 let _ = resume_pool_job(job.pid, job.pgid);
@@ -1936,6 +1973,13 @@ fn append_guard_event(event: &GuardEvent) {
 /// Uses 5s ticks when completely idle and 2s ticks when jobs are running or
 /// memory is below the warn threshold.
 pub async fn run_guard_loop(shutdown: Arc<Notify>) {
+    run_guard_loop_with_cache(shutdown, None).await;
+}
+
+async fn run_guard_loop_with_cache(
+    shutdown: Arc<Notify>,
+    latest: Option<Arc<std::sync::RwLock<Option<GuardSnapshot>>>>,
+) {
     let (ram_total, _) = local_memory_mib();
     let monitor = Arc::new(std::sync::Mutex::new(GuardMonitor::new(ram_total)));
     loop {
@@ -1943,6 +1987,11 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
         let snap = tokio::task::spawn_blocking(move || m.lock().unwrap().sample_and_enforce())
             .await
             .ok();
+        if let (Some(cache), Some(s)) = (&latest, &snap)
+            && let Ok(mut guard) = cache.write()
+        {
+            *guard = Some(s.clone());
+        }
         let wait = match snap {
             Some(s)
                 if s.state != GuardState::Ok
@@ -1965,11 +2014,7 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
     }
 }
 
-/// Returns the local host's latest `GuardSnapshot`, reading the fresh
-/// `guard-state.json` maintained by `host --managed` when recent (< 15 s) or
-/// sampling live on demand when the host isn't running.
-pub fn local_snapshot() -> GuardSnapshot {
-    let mut snapshot = load_snapshot(false);
+fn overlay_live_participation(mut snapshot: GuardSnapshot) -> GuardSnapshot {
     snapshot.cpu_percent = super::cpu::usage_percent().or(snapshot.cpu_percent);
     snapshot.pool_generation = super::participation::generation().ok();
     let enabled = snapshot.pool_generation.is_some();
@@ -1979,6 +2024,13 @@ pub fn local_snapshot() -> GuardSnapshot {
     // preference back into the memory monitor's pause/resume decisions.
     snapshot.holding_new_jobs |= !enabled;
     snapshot
+}
+
+/// Returns the local host's latest `GuardSnapshot`, reading the fresh
+/// `guard-state.json` maintained by `host --managed` when recent (< 35 s) or
+/// sampling live on demand when the host isn't running.
+pub fn local_snapshot() -> GuardSnapshot {
+    overlay_live_participation(load_snapshot(false))
 }
 
 /// A cached guard tick can predate the previous launch. Keep the monitor's
@@ -2020,7 +2072,7 @@ fn load_snapshot(admission: bool) -> GuardSnapshot {
     let mut finished = FinishedRuns::new();
     let (mut waiting, waiting_pids) =
         read_waiting_jobs(&live_pids, (!admission).then_some(&mut finished));
-    let (running, mut pool_pids) = read_active_jobs(&procs, &HashSet::new());
+    let (running, mut pool_pids) = read_active_jobs(&procs, &HashSet::new(), false);
     waiting.retain(|w| !running.iter().any(|j| j.run_id == w.run_id));
     pool_pids.extend(waiting_pids);
     let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
@@ -2058,8 +2110,13 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     let update = crate::update::InstalledUpdate::new()?;
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     let shutdown = Arc::new(Notify::new());
+    let latest: Arc<std::sync::RwLock<Option<GuardSnapshot>>> =
+        Arc::new(std::sync::RwLock::new(None));
     let guard_shutdown = shutdown.clone();
-    let guard_task = tokio::spawn(run_guard_loop(guard_shutdown));
+    let guard_task = tokio::spawn(run_guard_loop_with_cache(
+        guard_shutdown,
+        Some(latest.clone()),
+    ));
 
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
@@ -2084,6 +2141,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                 let Ok((mut stream, _addr)) = accepted else {
                     continue;
                 };
+                let latest = latest.clone();
                 tokio::spawn(async move {
                     let mut req_buf = [0u8; 512];
                     let _ = tokio::time::timeout(
@@ -2094,9 +2152,15 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                     let req = String::from_utf8_lossy(&req_buf);
                     let first_line = req.lines().next().unwrap_or("");
                     let body = if first_line.starts_with("GET /guard") || first_line.starts_with("GET / ") {
-                        let snap = tokio::task::spawn_blocking(local_snapshot)
-                            .await
-                            .ok();
+                        let cached = if env_u64("RL_GUARD_FAKE_FREE_MIB").is_none() {
+                            latest.read().ok().and_then(|g| g.clone())
+                        } else {
+                            None
+                        };
+                        let snap = match cached {
+                            Some(s) => Some(overlay_live_participation(s)),
+                            None => tokio::task::spawn_blocking(local_snapshot).await.ok(),
+                        };
                         match snap.and_then(|s| serde_json::to_string(&s).ok()) {
                             Some(json) => Some((200, "OK", json)),
                             None => Some((500, "Internal Server Error", r#"{"error":"snapshot failed"}"#.to_owned())),

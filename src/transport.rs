@@ -362,13 +362,27 @@ async fn query_ssh_g(ssh: &Path, host: &str) -> Option<SshConfigProbe> {
         .then(|| parse_ssh_g(&String::from_utf8_lossy(&out.stdout)))
 }
 
+type SshConfigCache = HashMap<(PathBuf, String), (Instant, bool)>;
+
+fn ssh_config_cache() -> &'static Mutex<SshConfigCache> {
+    static CACHE: OnceLock<Mutex<SshConfigCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn has_ssh_config_entry(ssh: &Path, name: &str) -> bool {
     if !is_safe_ssh_host_token(name) {
         return false;
     }
+    let key = (ssh.to_path_buf(), name.to_ascii_lowercase());
+    if let Ok(guard) = ssh_config_cache().lock()
+        && let Some((ts, cached)) = guard.get(&key)
+        && ts.elapsed() < Duration::from_secs(60)
+    {
+        return *cached;
+    }
     const BASELINE: &str = "render-link-default.invalid";
     let (base, named) = tokio::join!(query_ssh_g(ssh, BASELINE), query_ssh_g(ssh, name));
-    match (base, named) {
+    let present = match (base, named) {
         (Some(mut b), Some(mut n)) => {
             if b.hostname.as_deref() == Some(BASELINE) {
                 b.hostname = None;
@@ -379,7 +393,14 @@ async fn has_ssh_config_entry(ssh: &Path, name: &str) -> bool {
             b != n
         }
         _ => false,
+    };
+    if let Ok(mut guard) = ssh_config_cache().lock() {
+        if guard.len() >= 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
+        }
+        guard.insert(key, (Instant::now(), present));
     }
+    present
 }
 
 /// Resolves the SSH destination host for `worker`.

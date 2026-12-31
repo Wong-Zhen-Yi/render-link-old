@@ -148,7 +148,9 @@ impl Gui {
                     refresh = ui
                         .add(Button::icon_only(Icon::Refresh, "Refresh pool"))
                         .clicked();
-                    if view.fast_job.is_running() || view.remote_job.is_running() {
+                    if (view.fast_job.is_running() && view.heard_fast.is_none())
+                        || view.remote_job.is_running()
+                    {
                         ui.add(Spinner::default());
                     } else if ui.available_width() > 150.0
                         && let Some(time) = view.heard_fast

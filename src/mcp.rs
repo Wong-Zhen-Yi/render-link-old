@@ -142,8 +142,14 @@ pub fn main() -> Result<()> {
 }
 
 async fn join_notices(out: Out, notices: Arc<AtomicBool>, mut cursor: Option<u64>) {
+    let mut last_stamp = membership::journal_stamp();
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let stamp = membership::journal_stamp();
+        if cursor.is_some() && stamp == last_stamp {
+            continue;
+        }
+        last_stamp = stamp;
         let Ok(changes) = membership::changes(cursor) else {
             continue;
         };

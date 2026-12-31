@@ -270,8 +270,50 @@ impl PoolConfig {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_mountinfo_state(mountinfo: &str, target: &str) -> Option<bool> {
+    let mut saw_autofs = false;
+    let mut saw_real = false;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point) = pre.split_ascii_whitespace().nth(4) else {
+            continue;
+        };
+        if mount_point != target {
+            continue;
+        }
+        let Some(fstype) = post.split_ascii_whitespace().next() else {
+            continue;
+        };
+        if fstype == "autofs" {
+            saw_autofs = true;
+        } else {
+            saw_real = true;
+        }
+    }
+    if saw_real {
+        Some(true)
+    } else if saw_autofs {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn detect_local_mount() -> Option<String> {
-    let p = Path::new("/mnt/room-pc");
+    let target = "/mnt/room-pc";
+    // On Linux, touching an unmounted systemd autofs mountpoint via stat/read_dir
+    // blocks the thread for several seconds while systemd retries the mount.
+    // Reading /proc/self/mountinfo never triggers autofs.
+    #[cfg(target_os = "linux")]
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
+        && let Some(mounted) = linux_mountinfo_state(&mountinfo, target)
+    {
+        return mounted.then(|| target.to_owned());
+    }
+    let p = Path::new(target);
     if p.is_dir() && std::fs::read_dir(p).is_ok() {
         Some(p.to_string_lossy().into_owned())
     } else {
@@ -2269,5 +2311,24 @@ mod tests {
             !node.busy,
             "a CPU-lane job should not mark the heavy/GPU lane busy"
         );
+    }
+
+    #[test]
+    fn linux_mountinfo_avoids_triggering_unmounted_autofs() {
+        let unmounted =
+            "32 44 0:36 / /mnt/room-pc rw,relatime shared:43 - autofs systemd-1 rw,direct\n";
+        assert_eq!(
+            linux_mountinfo_state(unmounted, "/mnt/room-pc"),
+            Some(false)
+        );
+
+        let mounted = concat!(
+            "32 44 0:36 / /mnt/room-pc rw,relatime shared:43 - autofs systemd-1 rw,direct\n",
+            "88 32 0:51 / /mnt/room-pc rw,relatime shared:99 - cifs //room-pc/share rw\n"
+        );
+        assert_eq!(linux_mountinfo_state(mounted, "/mnt/room-pc"), Some(true));
+
+        let absent = "29 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n";
+        assert_eq!(linux_mountinfo_state(absent, "/mnt/room-pc"), None);
     }
 }

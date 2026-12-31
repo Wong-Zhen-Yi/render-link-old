@@ -983,11 +983,16 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         .timeout_secs
         .filter(|&t| t > 0)
         .map(|t| Instant::now() + Duration::from_secs(t));
+    let mut poll = tokio::time::interval(Duration::from_millis(500));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut canceled = false;
     let mut timed_out = false;
     let exit_code = loop {
-        if let Some(status) = child.try_wait()? {
-            break status.code().unwrap_or(1);
+        tokio::select! {
+            res = child.wait() => {
+                break res?.code().unwrap_or(1);
+            }
+            _ = poll.tick() => {}
         }
         let cancel_now = spec.cancel_file.exists();
         let timeout_now = deadline.is_some_and(|d| Instant::now() >= d);
@@ -1024,7 +1029,6 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
             let _ = child.wait().await;
             break if cancel_now { 130 } else { 124 };
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     };
 
     let _ = fs::remove_file(&spec.cancel_file);
@@ -1232,12 +1236,30 @@ pub async fn list_jobs(cfg: &PoolConfig, limit: usize) -> Result<JobsReport> {
     Ok(JobsReport { active, recent })
 }
 
+const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
+
 fn read_tail_lines(path: &Path, tail: usize) -> Result<(usize, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+
     if !path.is_file() {
         return Ok((0, "(no log output yet)".to_owned()));
     }
+    let mut file = File::open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > MAX_TAIL_READ_BYTES;
+    if truncated {
+        file.seek(SeekFrom::Start(len - MAX_TAIL_READ_BYTES))?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(MAX_TAIL_READ_BYTES) as usize);
+    file.read_to_end(&mut bytes)?;
+    // Drop a partial leading line when seeking into the middle of a large log.
+    let slice_bytes = if truncated && let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
+        &bytes[pos + 1..]
+    } else {
+        &bytes[..]
+    };
     // A job may print bytes that are not UTF-8; the log is still worth showing.
-    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    let text = String::from_utf8_lossy(slice_bytes).into_owned();
     let all: Vec<&str> = text.lines().collect();
     let slice = if tail > 0 && all.len() > tail {
         &all[all.len() - tail..]
@@ -2247,6 +2269,25 @@ mod tests {
         let (count, text) = read_tail_lines(&log, 2)?;
         assert_eq!(count, 2);
         assert_eq!(text, "l4\nl5");
+        Ok(())
+    }
+
+    #[test]
+    fn read_tail_lines_bounds_large_log_files_without_partial_leading_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("huge.log");
+        let mut content = String::with_capacity((MAX_TAIL_READ_BYTES as usize) + 4096);
+        let mut i = 0usize;
+        while content.len() <= (MAX_TAIL_READ_BYTES as usize) + 1024 {
+            content.push_str(&format!("line-{i:06}-padding-for-size\n"));
+            i += 1;
+        }
+        fs::write(&log, &content)?;
+        let (count, text) = read_tail_lines(&log, 3)?;
+        assert_eq!(count, 3);
+        let expected_last = format!("line-{:06}-padding-for-size", i - 1);
+        assert!(text.ends_with(&expected_last), "{text}");
+        assert!(!text.starts_with("padding"), "{text}");
         Ok(())
     }
 

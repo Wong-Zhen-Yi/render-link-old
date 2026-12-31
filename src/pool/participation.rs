@@ -4,6 +4,8 @@
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -50,7 +52,7 @@ struct State {
     job_scope: JobScope,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Status {
     pub enabled: bool,
     #[serde(default)]
@@ -321,7 +323,10 @@ fn finishing(dir: &Path) -> Result<bool> {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             other => other?,
         };
-        let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let meta: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
         if meta["managed_by_pool"] != true && meta["pool_worker"] != true {
             continue;
         }
@@ -396,9 +401,52 @@ fn replace_worker(path: &Path) -> Result<()> {
     })
 }
 
+/// Only trust the cached `(mtime, len)` once the file is at least 2 seconds old
+/// so rapid writes on coarse-mtime filesystems always re-read fresh contents.
+const WORKER_CACHE_MIN_AGE: Duration = Duration::from_secs(2);
+
+type WorkerVersionCache = (PathBuf, Option<(SystemTime, u64)>, bool);
+
+fn needs_update_cached(worker: &Path) -> Result<bool> {
+    static CACHE: Mutex<Option<WorkerVersionCache>> = Mutex::new(None);
+    let stamp = match fs::metadata(worker) {
+        Ok(meta) if meta.is_file() => {
+            let modified = meta.modified().ok();
+            let stable = modified.is_some_and(|m| {
+                SystemTime::now()
+                    .duration_since(m)
+                    .is_ok_and(|age| age >= WORKER_CACHE_MIN_AGE)
+            });
+            if stable {
+                Some(Some((modified.unwrap(), meta.len())))
+            } else {
+                None
+            }
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(stamp) = stamp
+        && let Ok(guard) = CACHE.lock()
+        && let Some((cached_path, cached_stamp, cached_result)) = guard.as_ref()
+        && cached_path == worker
+        && *cached_stamp == stamp
+    {
+        return Ok(*cached_result);
+    }
+    let result = needs_update(worker)?;
+    if let Some(stamp) = stamp
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        *guard = Some((worker.to_path_buf(), stamp, result));
+    }
+    Ok(result)
+}
+
 pub fn status() -> Result<Status> {
     let dir = root()?;
-    let worker_update_required = needs_update(&worker_path()?)?;
+    let worker_update_required = needs_update_cached(&worker_path()?)?;
     // Opening the launcher for the first time must not create pool files.
     let _gate = if dir.join("pool-launch.lock").try_exists()? {
         Some(gate(&dir)?)

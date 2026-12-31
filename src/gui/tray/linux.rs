@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use ksni::{MenuItem, blocking::TrayMethods, menu::StandardItem};
 
-use super::{Action, MenuState, OPEN, QUIT, icon};
+use super::{Action, MenuState, OPEN, QUIT, WakeFn, icon};
 
 pub(super) struct Tray {
     handle: ksni::blocking::Handle<Item>,
@@ -11,9 +11,9 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub(super) fn new(state: MenuState) -> anyhow::Result<Self> {
+    pub(super) fn new(state: MenuState, wake: WakeFn) -> anyhow::Result<Self> {
         let (send, events) = mpsc::channel();
-        let handle = Item { state, send }.spawn()?;
+        let handle = Item { state, send, wake }.spawn()?;
         Ok(Self { handle, events })
     }
 
@@ -39,6 +39,7 @@ impl Drop for Tray {
 struct Item {
     state: MenuState,
     send: Sender<Action>,
+    wake: WakeFn,
 }
 
 impl Item {
@@ -49,6 +50,7 @@ impl Item {
             activate: Box::new(move |item: &mut Self| {
                 if let Some(action) = action {
                     let _ = item.send.send(action);
+                    (item.wake)();
                 }
             }),
             ..Default::default()
@@ -87,6 +89,7 @@ impl ksni::Tray for Item {
 
     fn activate(&mut self, _: i32, _: i32) {
         let _ = self.send.send(Action::Open);
+        (self.wake)();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -110,6 +113,7 @@ impl ksni::Tray for Item {
 
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
         // Fall back to a normal window instead of leaving an unreachable process.
+        (self.wake)();
         false
     }
 }

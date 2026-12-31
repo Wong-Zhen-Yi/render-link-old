@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Instance {
+pub(in crate::gui) struct Instance {
     _lock: File,
     request: PathBuf,
 }
@@ -42,6 +42,16 @@ impl Instance {
 
     pub(super) fn take_request(&self) -> bool {
         self.request.exists() && fs::remove_file(&self.request).is_ok()
+    }
+
+    pub(super) fn request_path(&self) -> PathBuf {
+        self.request.clone()
+    }
+
+    /// Non-consuming check used by the background watcher to wake the UI only
+    /// when another launch requested a window or a restart lock is held.
+    pub(in crate::gui) fn has_signal(request: &Path) -> bool {
+        request.exists() || locked(&request.with_file_name("desktop.restart")).unwrap_or(false)
     }
 }
 

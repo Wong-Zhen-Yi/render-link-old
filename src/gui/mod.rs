@@ -78,7 +78,7 @@ impl Gui {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(8)
-            .thread_keep_alive(Duration::from_secs(10))
+            .thread_keep_alive(Duration::from_secs(60))
             .enable_all()
             .build()?;
         Ok(Self {

@@ -154,9 +154,13 @@ fn registered_jobs_in(dir: &Path, live: &HashSet<u32>) -> Vec<RegisteredJob> {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::fmt::Write as _;
+    use std::fs::File;
+    use std::io::Read;
     use std::sync::OnceLock;
 
     const PF_KTHREAD: u64 = 0x0020_0000;
+    const HEAVY_MIN_RSS_BYTES: u64 = 24 << 20;
 
     fn page_size() -> u64 {
         static PAGE: OnceLock<u64> = OnceLock::new();
@@ -167,22 +171,64 @@ mod linux {
         })
     }
 
+    fn read_small_proc_file<'a>(path: &str, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+        let mut file = File::open(path).ok()?;
+        let n = file.read(buf).ok()?;
+        (n > 0).then_some(&buf[..n])
+    }
+
+    fn needs_cmdline(comm: &str, rss_bytes: u64) -> bool {
+        if rss_bytes < HEAVY_MIN_RSS_BYTES {
+            return false;
+        }
+        let lower = comm.to_ascii_lowercase();
+        lower.starts_with("blender")
+            || lower.starts_with("unrealeditor")
+            || lower.contains("unrealbuildtool")
+            || lower == "python"
+            || lower == "python3"
+            || lower.starts_with("python3.")
+            || lower == "py"
+            || lower == "cargo"
+            || lower == "rustc"
+            || matches!(
+                lower.as_str(),
+                "ollama"
+                    | "llama-server"
+                    | "llama-cli"
+                    | "ollama_llama_server"
+                    | "piper"
+                    | "ffmpeg"
+                    | "bob"
+            )
+    }
+
     pub(super) fn process_snapshot() -> Vec<super::ProcessInfo> {
         let page = page_size();
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(256);
+        let mut path_buf = String::with_capacity(32);
+        let mut stat_buf = [0u8; 1024];
+        let mut cmd_buf = [0u8; 512];
         for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            let name_os = entry.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
                 continue;
             };
             if pid <= 1 {
                 continue;
             }
-            let Ok(stat_text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            path_buf.clear();
+            let _ = write!(path_buf, "/proc/{pid}/stat");
+            let Some(stat_bytes) = read_small_proc_file(&path_buf, &mut stat_buf) else {
                 continue;
             };
+            let stat_text = String::from_utf8_lossy(stat_bytes);
             let Some((comm, ppid, pgid, flags, rss_pages)) = parse_stat_full(&stat_text) else {
                 continue;
             };
@@ -190,17 +236,10 @@ mod linux {
                 continue;
             }
             let rss_bytes = rss_pages.saturating_mul(page);
-            let lower = comm.to_ascii_lowercase();
-            let interesting = rss_bytes >= (16 << 20)
-                || lower.starts_with("python")
-                || lower.starts_with("blender")
-                || lower.starts_with("unreal")
-                || lower.starts_with("cargo")
-                || lower.starts_with("rustc")
-                || lower == "bob";
-            let cmdline = if interesting {
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .ok()
+            let cmdline = if needs_cmdline(&comm, rss_bytes) {
+                path_buf.clear();
+                let _ = write!(path_buf, "/proc/{pid}/cmdline");
+                read_small_proc_file(&path_buf, &mut cmd_buf)
                     .map(|raw| {
                         raw.split(|b| *b == 0)
                             .filter(|s| !s.is_empty())
@@ -239,6 +278,23 @@ mod linux {
         let flags = fields.nth(3)?.parse::<u64>().ok()?; // 6: flags
         let rss_pages = fields.nth(14)?.parse::<i64>().ok()?.max(0) as u64; // 21: rss
         Some((comm, ppid, pgid, flags, rss_pages))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cmdline_filter_skips_irrelevant_and_small_processes() {
+            assert!(!needs_cmdline("chrome", 512 << 20));
+            assert!(!needs_cmdline("gnome-shell", 256 << 20));
+            assert!(!needs_cmdline("python3", 10 << 20));
+            assert!(needs_cmdline("python3", 32 << 20));
+            assert!(needs_cmdline("blender", 64 << 20));
+            assert!(needs_cmdline("rustc", 128 << 20));
+            assert!(needs_cmdline("ffmpeg", 40 << 20));
+            assert!(needs_cmdline("ollama", 256 << 20));
+        }
     }
 }
 
@@ -370,7 +426,7 @@ mod windows {
                             pid,
                             ppid,
                             pgid: 0,
-                            cmdline: name.clone(),
+                            cmdline: String::new(),
                             name,
                             rss_bytes: entry.working_set_size as u64,
                         });
@@ -449,7 +505,7 @@ mod macos {
             pid,
             ppid: info.pbsd.pbi_ppid,
             pgid: info.pbsd.pbi_pgid,
-            cmdline: name.clone(),
+            cmdline: String::new(),
             name,
             rss_bytes: info.ptinfo.pti_resident_size,
         })

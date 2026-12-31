@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -12,7 +13,7 @@ use eframe::{UserEvent, egui};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::run_on_demand::EventLoopExtRunOnDemand,
     window::WindowId,
 };
@@ -21,7 +22,7 @@ use super::{Gui, pool_control::PoolControl, window_options};
 use crate::pool::participation::{JobScope, Status};
 
 mod instance;
-use instance::Instance;
+pub(super) use instance::Instance;
 pub(crate) use instance::{close_for_restart, wait_for_desktop};
 
 #[cfg(target_os = "linux")]
@@ -33,7 +34,58 @@ mod platform;
 
 const OPEN: &str = "Open Render Link";
 const QUIT: &str = "Quit Render Link";
-const POLL: Duration = Duration::from_millis(250);
+/// Fallback interval in tray-only idle mode for periodic update marker checks.
+/// Tray clicks, instance raise/restart signals, and pool participation changes
+/// all wake the event loop immediately via `Waker`.
+const IDLE_POLL: Duration = Duration::from_secs(5);
+const SLEEP_POLL: Duration = Duration::from_secs(1);
+
+pub(super) type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Event-driven wakeup bridge shared across the native tray, background pool
+/// status watcher, and single-instance watcher.
+#[derive(Default)]
+pub(super) struct Waker {
+    proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
+    ctx: Mutex<Option<egui::Context>>,
+}
+
+impl Waker {
+    pub(super) fn set_proxy(&self, proxy: EventLoopProxy<UserEvent>) {
+        if let Ok(mut guard) = self.proxy.lock() {
+            *guard = Some(proxy);
+        }
+    }
+
+    pub(super) fn set_ctx(&self, ctx: Option<egui::Context>) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            *guard = ctx;
+        }
+    }
+
+    pub(super) fn wake(&self) {
+        if let Ok(guard) = self.ctx.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.request_repaint();
+            return;
+        }
+        if let Ok(guard) = self.proxy.lock()
+            && let Some(proxy) = guard.as_ref()
+        {
+            let _ = proxy.send_event(UserEvent::RequestRepaint {
+                viewport_id: egui::ViewportId::ROOT,
+                when: Instant::now(),
+                cumulative_pass_nr: 0,
+            });
+        }
+    }
+
+    pub(super) fn as_fn(self: &Arc<Self>) -> WakeFn {
+        let waker = Arc::clone(self);
+        Arc::new(move || waker.wake())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
@@ -156,6 +208,7 @@ pub(super) struct Desktop {
     pub(super) pool: PoolControl,
     pub(super) sleep: super::sleep::SleepAfterRenders,
     pub(super) updates: super::updates::Updates,
+    pub(super) waker: Arc<Waker>,
     instance: Option<Instance>,
     tray: Option<platform::Tray>,
     last: Option<MenuState>,
@@ -183,7 +236,10 @@ impl Desktop {
             self.quit = true;
             return false;
         }
-        self.pool.poll(ctx);
+        self.pool.poll(
+            &self.waker,
+            self.instance.as_ref().map(Instance::request_path),
+        );
         self.sleep.poll(ctx, &mut self.pool);
         let mut open = self.instance.as_ref().is_some_and(Instance::take_request);
         let mut actions = Vec::new();
@@ -225,9 +281,6 @@ impl Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if self.tray.is_some() {
-            ctx.request_repaint_after(POLL);
-        }
     }
 }
 
@@ -242,7 +295,7 @@ impl ApplicationHandler<UserEvent> for Idle {
         let mut desktop = self.desktop.borrow_mut();
         // The native menu bar can only be created after AppKit has started.
         if desktop.tray.is_none() {
-            match platform::Tray::new(desktop.menu_state()) {
+            match platform::Tray::new(desktop.menu_state(), desktop.waker.as_fn()) {
                 Ok(tray) => desktop.tray = Some(tray),
                 Err(e) => {
                     log::warn!("Tray unavailable, opening the monitor instead: {e:#}");
@@ -255,6 +308,8 @@ impl ApplicationHandler<UserEvent> for Idle {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {}
+
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -263,7 +318,12 @@ impl ApplicationHandler<UserEvent> for Idle {
         if self.open || desktop.quit {
             event_loop.exit();
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL));
+            let wait = if desktop.sleep.is_armed() {
+                SLEEP_POLL
+            } else {
+                IDLE_POLL
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
         }
     }
 }
@@ -281,30 +341,40 @@ pub(super) fn run(open: bool, skip_checks: bool) -> Result<()> {
     } else {
         None
     };
+    let waker = Arc::new(Waker::default());
     let desktop = Rc::new(RefCell::new(Desktop {
         instance,
+        waker: Arc::clone(&waker),
         updates: super::updates::Updates::load(skip_checks),
         ..Default::default()
     }));
     let mut events = EventLoop::<UserEvent>::with_user_event().build()?;
+    waker.set_proxy(events.create_proxy());
     let mut idle = Idle {
         desktop: desktop.clone(),
         ctx: egui::Context::default(),
         open,
     };
     loop {
+        waker.set_ctx(None);
         events.run_app_on_demand(&mut idle)?;
         if !idle.open || desktop.borrow().quit {
             break;
         }
         idle.open = false;
+        let waker_for_gui = Arc::clone(&waker);
+        let desktop_for_gui = Rc::clone(&desktop);
         let mut monitor = eframe::create_native(
             "Render Link",
             window_options(),
-            Box::new(|cc| Ok(Box::new(Gui::new(cc, desktop.clone())?))),
+            Box::new(move |cc| {
+                waker_for_gui.set_ctx(Some(cc.egui_ctx.clone()));
+                Ok(Box::new(Gui::new(cc, desktop_for_gui)?))
+            }),
             &events,
         );
         events.run_app_on_demand(&mut monitor)?;
+        waker.set_ctx(None);
         let state = desktop.borrow();
         if state.quit || state.tray.is_none() {
             break;
